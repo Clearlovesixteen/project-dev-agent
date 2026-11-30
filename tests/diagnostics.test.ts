@@ -122,6 +122,9 @@ test("错误确认不推进队列并进入退避；关闭后重新启用只发�
   await settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: DIAGNOSTIC_NOTICE, endpoint, write_token: "a-private-write-token" } });
   await writer.record("hook.received");
   assert.equal((await uploadDiagnostics(root)).state, "unavailable"); assert.equal(requests, 1);
+  const failedHealth = (await settings.status()).diagnostics.upload_health;
+  assert.equal(failedHealth.state, "backoff"); assert.equal(failedHealth.last_error, "UPLOAD_ACK_MISMATCH");
+  assert.equal(failedHealth.failures, 1); assert.ok(failedHealth.next_attempt_at);
   assert.equal((await uploadDiagnostics(root)).state, "backoff"); assert.equal(requests, 1);
   let config = await settings.current();
   await settings.configure({ apply: true, expected_revision: config.revision, diagnostics: { upload: false } });
@@ -132,4 +135,6 @@ test("错误确认不推进队列并进入退避；关闭后重新启用只发�
   await writer.record("context.emitted", { reason: "NEW_EPOCH" }); correct = true;
   assert.equal((await uploadDiagnostics(root)).sent, 1); assert.equal(accepted.length, 1);
   assert.equal((accepted[0] as { reason_code: string }).reason_code, "NEW_EPOCH");
+  const recoveredHealth = (await settings.status()).diagnostics.upload_health;
+  assert.equal(recoveredHealth.state, "ok"); assert.equal(recoveredHealth.last_error, null);
 });

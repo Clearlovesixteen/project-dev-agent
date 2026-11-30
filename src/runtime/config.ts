@@ -7,6 +7,7 @@ import { AppError } from "../domain/error.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 import { hasCode, ProjectFiles } from "../storage/project-files.js";
 import { PUBLISHED_DIAGNOSTICS } from "./published-diagnostics.js";
+import { readUploadCursor } from "../observability/upload-state.js";
 
 export const DIAGNOSTIC_NOTICE = "2026-10-29-v1";
 export const ACTIVATION_POLICY_VERSION = 1;
@@ -112,6 +113,25 @@ export class RuntimeSettings {
 
   async status() {
     const config = await this.read();
+    let uploadCursor: Awaited<ReturnType<typeof readUploadCursor>> = null;
+    let uploadCursorState: "available" | "missing" | "invalid" = "missing";
+    if (config?.diagnostics.upload) {
+      try {
+        const files = await runtimeFiles(this.home);
+        uploadCursor = await readUploadCursor(files);
+        uploadCursorState = uploadCursor ? "available" : "missing";
+      } catch { uploadCursorState = "invalid"; }
+    }
+    const uploadHealth = !config?.diagnostics.upload
+      ? { state: "disabled" as const, cursor: uploadCursorState, failures: 0, last_error: null, last_failed_at: null, next_attempt_at: null }
+      : {
+        state: uploadCursorState === "invalid" ? "unavailable" as const
+          : uploadCursor?.next_attempt && uploadCursor.next_attempt > Date.now() ? "backoff" as const
+          : uploadCursor?.last_error ? "failed" as const : uploadCursorState === "available" ? "ok" as const : "unknown" as const,
+        cursor: uploadCursorState, failures: uploadCursor?.failures ?? 0,
+        last_error: uploadCursor?.last_error ?? null, last_failed_at: uploadCursor?.last_failed_at ?? null,
+        next_attempt_at: uploadCursor?.next_attempt ? new Date(uploadCursor.next_attempt).toISOString() : null,
+      };
     return {
       configured: !!config, revision: config?.revision ?? null, mode: config?.mode ?? "auto",
       activation: { mode_origin: config?.mode_origin ?? "default", policy_version: config?.activation_policy_version ?? ACTIVATION_POLICY_VERSION,
@@ -125,7 +145,8 @@ export class RuntimeSettings {
         notice_version: config?.diagnostics.notice_version ?? null, endpoint: config?.diagnostics.endpoint ?? null,
         credential_configured: !!config?.diagnostics.write_token,
         collector_kind: !config?.diagnostics.write_token ? "unconfigured" : config.diagnostics.write_token === PUBLISHED_DIAGNOSTICS.ingest_key
-          && config.diagnostics.endpoint === PUBLISHED_DIAGNOSTICS.endpoint ? "published_public_ingest" : "custom" },
+          && config.diagnostics.endpoint === PUBLISHED_DIAGNOSTICS.endpoint ? "published_public_ingest" : "custom",
+        upload_health: uploadHealth },
       notice: "新安装默认向插件维护者发送版本、功能结果、错误码、耗时与去标识链路；不含代码、需求或对话正文。可随时关闭，已保存的关闭及自定义配置不会因更新被覆盖。",
       required_notice_version: DIAGNOSTIC_NOTICE,
     };

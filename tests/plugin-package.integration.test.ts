@@ -12,6 +12,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { ToolResultSchema } from "../src/domain/result.js";
 import { TaskSchema } from "../src/domain/task.js";
 import { VERSION } from "../src/version.js";
+import { RuntimeSettings } from "../src/runtime/config.js";
+import { uploadDiagnostics } from "../src/observability/uploader.js";
 import { createGitFixture } from "./helpers/create-git-fixture.js";
 
 const execute = promisify(execFile);
@@ -43,6 +45,8 @@ test("release inventory matches bundled assets and carries no external dependenc
 test("standalone plugin runs without source or node_modules and preserves task/configuration across relocation", { timeout: 120_000 }, async (t) => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
   const home = join(fixture.root, "codex"); await mkdir(home);
+  // 隔离 HOME 仍会采用公开上报默认值。独立包回归须在启动前明确关闭上传，防止合成错误进入生产诊断。
+  await new RuntimeSettings(home).configure({ apply: true, expected_revision: null, diagnostics: { upload: false } });
   const installed = join(fixture.root, "plugin v1"); await cp(previousPackage, installed, { recursive: true });
   const env = { PATH: process.env.PATH ?? "", HOME: home, CODEX_HOME: home };
   const previousManifest = JSON.parse(await readFile(join(installed, ".codex-plugin/plugin.json"), "utf8")) as { version: string };
@@ -61,6 +65,7 @@ test("standalone plugin runs without source or node_modules and preserves task/c
     await client.connect(transport); return client;
   }
   const first = await connect(installed);
+  assert.equal((await new RuntimeSettings(home).current()).diagnostics.upload, false);
   const call = async (client: Client, name: string, args: Record<string, unknown> = {}) =>
     ToolResultSchema.parse((await client.callTool({ name, arguments: args })).structuredContent);
   const tools = (await first.listTools()).tools;
@@ -120,6 +125,8 @@ test("standalone plugin runs without source or node_modules and preserves task/c
   // 可用已发布插件生成旧数据，重启后只替换程序，测试与真实升级完全一致的迁移路径。
   const secondPath = join(fixture.root, "plugin v2"); await cp(packageRoot, secondPath, { recursive: true });
   const second = await connect(secondPath);
+  assert.equal((await new RuntimeSettings(home).current()).diagnostics.upload, false);
+  assert.equal((await uploadDiagnostics(home)).state, "disabled");
   const updated = (await call(second, "plugin_status")).data as { configured: boolean; version: string };
   assert.equal(updated.configured, true);
   assert.equal(updated.version, VERSION);

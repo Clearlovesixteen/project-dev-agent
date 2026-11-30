@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, rm, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { bindWorktree } from "../src/git/index.js";
 import { collectSourceStamp } from "../src/project-knowledge/source-stamp.js";
@@ -46,4 +46,41 @@ test("a file changed during analysis returns VIEW_CHANGED", async (t) => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
   const binding = await bindWorktree(fixture.path);
   await assert.rejects(collectSourceStamp(binding, { onCaptured: () => appendFile(`${fixture.path}/src/index.ts`, "\n// changed while reading\n") }), (error: unknown) => error instanceof Error && "code" in error && error.code === "VIEW_CHANGED");
+});
+
+// 两次指纹读取期间新增的配置不在初始范围内，必须重新发现，不能发布遗漏依赖的视图。
+test("局部模型校验期间新增依赖声明时要求重新读取", async t => {
+  const fixture = await createGitFixture(); t.after(fixture.cleanup);
+  const binding = await bindWorktree(fixture.path);
+  await assert.rejects(collectSourceStamp(binding, {
+    paths: ["src/service.js"], includeConfiguration: true,
+    onCaptured: async () => {
+      await mkdir(`${fixture.path}/new-package`);
+      await writeFile(`${fixture.path}/new-package/package.json`, '{"dependencies":{"new-library":"1.0.0"}}');
+    },
+  }), (error: unknown) => error instanceof Error && "code" in error && error.code === "VIEW_CHANGED");
+});
+
+// 并行读取不能让较晚完成的文件抢占前序文件的容量，临界来源仍须保留确定的部分覆盖。
+test("源码指纹在总量上限附近按路径稳定截断，不把超额来源当成有效证据", async t => {
+  const fixture = await createGitFixture(); t.after(fixture.cleanup);
+  await mkdir(`${fixture.path}/large-sources`);
+  const contents = Buffer.alloc(8 * 1024 * 1024, 97);
+  const paths = [];
+  for (let index = 0; index < 17; index++) {
+    const path = `large-sources/${String(index).padStart(2, "0")}.txt`;
+    await writeFile(`${fixture.path}/${path}`, contents);
+    paths.push(path);
+  }
+  const binding = await bindWorktree(fixture.path);
+  const first = await collectSourceStamp(binding, { paths });
+  const second = await collectSourceStamp(binding, { paths });
+  assert.equal(first.stamp_id, second.stamp_id);
+  assert.equal(first.coverage.complete, false);
+  assert.equal(first.coverage.read, 16);
+  assert.equal(first.coverage.unreadable, 1);
+  assert.ok(first.coverage.bytes <= 128 * 1024 * 1024 + 64 * 1024);
+  assert.deepEqual(first.entries.slice(0, 16).map(entry => entry.kind), Array(16).fill("file"));
+  assert.equal(first.entries[16]!.kind, "unreadable");
+  assert.equal(first.entries[16]!.sha256, null);
 });

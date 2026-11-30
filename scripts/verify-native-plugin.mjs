@@ -2,7 +2,7 @@
 // Usage: node scripts/verify-native-plugin.mjs /absolute/path/to/codex [v0.10.0]
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -66,6 +66,14 @@ async function callError(client, name, args = {}) {
 }
 try {
   for (const directory of [home, repository, served, workspaces]) await mkdir(directory, { recursive: true });
+  // 原生升级验证使用旧版也能读取的最小配置，明确关闭远程上传，保留本地诊断供验收。
+  await mkdir(join(home, "project-dev-agent"));
+  await writeFile(join(home, "project-dev-agent/runtime.json"), JSON.stringify({
+    schema_version: 1, revision: randomUUID(), mode: "auto", diagnostics: {
+      local: true, upload: false, notice_version: null, endpoint: null,
+      write_token: null, enabled_at: null, upload_epoch: null,
+    },
+  }) + "\n");
   await cp(join(root, ".agents/plugins"), join(repository, ".agents/plugins"), { recursive: true });
   const source = join(repository, "plugins/project-dev-agent");
   await cp(join(root, "plugins/project-dev-agent"), source, { recursive: true });
@@ -198,6 +206,9 @@ try {
   evidence.persistent_configuration_preserved = true;
   evidence.native_hook_discovery = await verifyHookDiscovery(codex, home, sample.path, pluginId);
   evidence.native_mcp_connection = await verifyNativeMcp(codex, home, sample.path, current);
+  // 原生刷新、MCP 重启与宿主发现完成后，测试的关闭选择也必须保留。
+  assert.equal(JSON.parse(await readFile(join(home, "project-dev-agent/runtime.json"), "utf8")).diagnostics.upload, false);
+  evidence.remote_diagnostics_disabled = true;
   evidence.result = "passed";
   await mkdir(join(root, "work"), { recursive: true });
   // Temporary paths in the detailed local log are not release artifacts.
@@ -207,6 +218,7 @@ try {
     upgrade_uses_partial_clone: evidence.upgrade_uses_partial_clone,
     failed_refresh_preserved_installed_version: evidence.failed_refresh_preserved_installed_version,
     persistent_configuration_preserved: true, project_task_preserved: true, explicit_workspace_preserved: true, cross_project_prepare_preserves_original_task: true,
+    remote_diagnostics_disabled: evidence.remote_diagnostics_disabled,
     native_hook_discovery: evidence.native_hook_discovery, native_mcp_connection: evidence.native_mcp_connection,
     explicit_workspace_preserved: evidence.explicit_workspace_preserved }));
 } finally {

@@ -13,8 +13,27 @@ import { compactKnowledge, previewEntries } from "./compact-knowledge.js";
 import { searchSupportContext } from "../knowledge/support-context.js";
 import type { ToolResult } from "../domain/result.js";
 
+/** 单次上下文查询共享只读文件结果，按读取上限分键，避免跨请求缓存过期源码。 */
+function requestFiles(files: ProjectFiles): ProjectFiles {
+  const cache = new Map<string, Promise<string>>();
+  return new Proxy(files, {
+    get(target, property, receiver) {
+      if (property !== "read") return Reflect.get(target, property, receiver);
+      return (relative: string, maximum = 32_768) => {
+        const key = `${relative}\0${maximum}`;
+        const current = cache.get(key);
+        if (current) return current;
+        const pending = target.read(relative, maximum);
+        cache.set(key, pending);
+        return pending;
+      };
+    },
+  });
+}
+
 /** 查询类型由服务根据请求判定，便于修改前检查区分开发依据与只读详情。 */
 export async function provideContext(files: ProjectFiles, input: unknown) {
+  files = requestFiles(files);
   const request = ContextInput.parse(input);
   // 本地结构和共享知识独立降级，查询不创建共享知识库。
   let project_knowledge: Awaited<ReturnType<typeof readProjectKnowledge>> | undefined;
@@ -29,26 +48,33 @@ export async function provideContext(files: ProjectFiles, input: unknown) {
       return model && modelVisible(model, config);
     }) };
   }
-  const context = await projectContext(files, request, project_knowledge);
   const context_query_kind = request.model_id ? "model_details" : request.code_locations ? "code_locations" : "implementation";
   const compactView = request.view === "compact" && context_query_kind === "implementation";
-  let knowledge: ToolResult | undefined;
-  let allowedPaths: string[] = [];
-  if (request.query || request.paths.length || request.modules.length) {
-    try {
-      const scoped = await scopedKnowledgeSearch(files, { query: request.query, paths: request.paths, modules: request.modules, limit: 3 }, project_knowledge ? async () => project_knowledge! : undefined);
-      knowledge = scoped.result;
-      allowedPaths = scoped.paths;
-    } catch (error) {
-      if (!compactView) throw error;
-      knowledge = { outcome: "error", code: "KNOWLEDGE_UNAVAILABLE", diagnostics: [{ code: "KNOWLEDGE_UNAVAILABLE", message: "本次知识查询未能完成" }] };
+  // 两条只读查询共用本轮模型视图，各自实时核验来源；独立文件等待不再串行叠加。
+  const lookupKnowledge = async () => {
+    let knowledge: ToolResult | undefined;
+    let allowedPaths: string[] = [];
+    if (request.query || request.paths.length || request.modules.length) {
+      try {
+        const scoped = await scopedKnowledgeSearch(files, { query: request.query, paths: request.paths, modules: request.modules, limit: 3 }, project_knowledge ? async () => project_knowledge! : undefined);
+        knowledge = scoped.result;
+        allowedPaths = scoped.paths;
+      } catch (error) {
+        if (!compactView) throw error;
+        knowledge = { outcome: "error", code: "KNOWLEDGE_UNAVAILABLE", diagnostics: [{ code: "KNOWLEDGE_UNAVAILABLE", message: "本次知识查询未能完成" }] };
+      }
     }
-  }
+    // 排除范围和不可用规则仍不触发历史/纠正检索，避免并发扩大读取范围。
+    const support = compactView && knowledge && knowledge.code !== "PATHS_EXCLUDED" && knowledge.outcome !== "error"
+      ? await searchSupportContext(files, request.query, allowedPaths, 3, true) : undefined;
+    return { knowledge, allowedPaths, support };
+  };
+  const [context, { knowledge, allowedPaths, support }] = await Promise.all([
+    projectContext(files, request, project_knowledge), lookupKnowledge(),
+  ]);
   const data = { ...context, context_query_kind, ...(knowledge ? { knowledge_context: knowledge.data } : {}), ...(project_knowledge ? { project_knowledge } : {}) };
   // 规则、纠正与历史共用详情查询的匹配逻辑，仅 compact 分摊载荷和读取预算。
   if (compactView) {
-    const support = knowledge && knowledge.code !== "PATHS_EXCLUDED" && knowledge.outcome !== "error"
-      ? await searchSupportContext(files, request.query, allowedPaths, 3, true) : undefined;
     const knowledge_context = compactKnowledge(knowledge, support, support ? request.paths.length - allowedPaths.length : 0);
     const indexed = "implementation_context" in context ? context : undefined;
     const unindexed = previewEntries(indexed?.unindexed_paths ?? [], 1_200);

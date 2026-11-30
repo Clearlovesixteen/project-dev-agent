@@ -112,9 +112,11 @@ async function readEntry(root: string, path: string, status: StatusKind[], total
     try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return SourceEntrySchema.parse({ path, kind: "unreadable", sha256: null, bytes: 0, status, error: "file_limit" });
+      // 每个读取器复用一块缓冲区，避免大来源在每个数据块上重复分配内存。
+      const buffer = Buffer.alloc(64 * 1024);
       const hash = createHash("sha256"); let bytes = 0;
       for (;;) {
-        const buffer = Buffer.alloc(64 * 1024), result = await handle.read(buffer, 0, buffer.length, null);
+        const result = await handle.read(buffer, 0, buffer.length, null);
         if (!result.bytesRead) break;
         bytes += result.bytesRead; total.bytes += result.bytesRead;
         if (total.bytes > MAX_TOTAL_BYTES) return SourceEntrySchema.parse({ path, kind: "unreadable", sha256: null, bytes: 0, status, error: "file_limit" });
@@ -142,7 +144,16 @@ async function capture(binding: WorktreeBinding, scope?: readonly string[], scop
   const candidates = scope ? { paths: scope, statuses: scopedStatuses, statusRaw: Buffer.alloc(0), excludedCount: 0 }
     : await candidatePaths(binding);
   const total = { bytes: 0 }, entries: SourceEntry[] = [];
-  for (const path of candidates.paths) entries.push(await readEntry(binding.root, path, candidates.statuses.get(path) ?? ["tracked"], total));
+  // 每批最多 4 个读取器。按单文件上限预留总量空间，临近 128 MiB 时恢复串行，
+  // 保证稳定来源在容量边界仍按路径顺序截断；两个独立内容快照继续完整核对。
+  for (let offset = 0; offset < candidates.paths.length;) {
+    const remaining = MAX_TOTAL_BYTES - total.bytes;
+    const concurrency = Math.min(4, Math.max(1, Math.floor(remaining / MAX_FILE_BYTES)));
+    const batch = candidates.paths.slice(offset, offset + concurrency);
+    const captured = await Promise.all(batch.map(path => readEntry(binding.root, path, candidates.statuses.get(path) ?? ["tracked"], total)));
+    entries.push(...captured);
+    offset += batch.length;
+  }
   const status = { staged: 0, unstaged: 0, untracked: 0, deleted: 0, renamed: 0 };
   for (const entry of entries) for (const kind of entry.status) if (kind in status) status[kind as keyof typeof status]++;
   const configuration = entries.filter((entry) => isConfigurationPath(entry.path)).map((entry) => ({ path: entry.path, sha256: entry.sha256 }));
@@ -170,8 +181,16 @@ export async function collectSourceStamp(binding: WorktreeBinding, options: { on
   const paths = scoped ? [...scoped].sort() : undefined;
   const first = await capture(binding, paths, scopedStatuses);
   await options.onCaptured?.();
-  const second = await capture(binding, paths, scopedStatuses);
-  if (first.signature !== second.signature || JSON.stringify(first.stamp.entries) !== JSON.stringify(second.stamp.entries)) throw new AppError("VIEW_CHANGED", "生成源码视图期间工作树发生变化，请重新读取");
+  // 局部校验也要重新枚举新增配置，避免初始路径集合遗漏读取期间增加的依赖声明。
+  // 这里只枚举 Git 路径，与第二次内容读取并行，不读取其余业务文件。
+  const [second, currentPaths] = await Promise.all([
+    capture(binding, paths, scopedStatuses),
+    scoped && options.includeConfiguration
+      ? readGit(binding.root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).then(result => nulFields(result.stdout))
+      : Promise.resolve([] as string[]),
+  ]);
+  const configurationAdded = scoped && currentPaths.some(path => !excluded(path) && isConfigurationPath(path) && !scoped.has(path));
+  if (configurationAdded || first.signature !== second.signature || JSON.stringify(first.stamp.entries) !== JSON.stringify(second.stamp.entries)) throw new AppError("VIEW_CHANGED", "生成源码视图期间工作树发生变化，请重新读取");
   const stamp = { ...first.stamp, stamp_id: digest(JSON.stringify(first.stamp)) };
   return SourceStampSchema.parse(stamp);
 }

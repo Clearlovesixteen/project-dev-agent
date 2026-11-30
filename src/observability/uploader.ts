@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { z } from "zod";
 import { DIAGNOSTIC_NOTICE, RuntimeSettings, runtimeFiles, type RuntimeConfig } from "../runtime/config.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 import { hasCode } from "../storage/project-files.js";
@@ -9,10 +8,9 @@ import { uploadQueue, type UploadPage } from "./upload-queue.js";
 import { assertAcknowledgementV2, hasDiagnosticDetail, legacyDiagnosticProjection, type BatchAcknowledgementV2 } from "./batch.js";
 import { saveUploadReceipt } from "./upload-receipts.js";
 import { bestEffort } from "../runtime/best-effort.js";
+import { UploadCursor, type UploadCursorValue, type UploadFailureReason } from "./upload-state.js";
 
 const CURSOR = "project-dev-agent/telemetry/upload.json";
-const Cursor = z.object({ epoch: z.uuid(), positions: z.record(z.string(), z.number().int().nonnegative()),
-  failures: z.number().int().min(0).max(10).default(0), next_attempt: z.number().nonnegative().default(0) }).strict();
 
 /** 同一次失败上报共享追踪标识；积压只统计当前读取窗口内尚未确认的事件。 */
 async function recordTimeout(writer: DiagnosticWriter, reason: string, duration: number, pages: UploadPage[], pending: boolean, attempt: number) {
@@ -46,12 +44,12 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
     catch (error) { if (hasCode(error, "UPLOAD_BUSY")) return { state: "busy", sent: 0 }; throw error; }
     let previous: string | undefined;
     try { previous = await files.read(CURSOR); } catch (error) { if (!hasCode(error, "ENOENT")) throw error; }
-    const prior = previous ? Cursor.parse(JSON.parse(previous)) : undefined;
+    const prior = previous ? UploadCursor.parse(JSON.parse(previous)) : undefined;
     const sameEpoch = prior?.epoch === diagnostics.upload_epoch;
     if (sameEpoch && prior.next_attempt > Date.now()) return { state: "backoff", sent: 0 };
     let positions = sameEpoch ? { ...prior.positions } : {} as Record<string, number>;
     let failures = sameEpoch ? prior.failures : 0;
-    const save = async (value: z.infer<typeof Cursor>) => {
+    const save = async (value: UploadCursorValue) => {
       const next = JSON.stringify(value);
       if (previous !== undefined) await files.replace(CURSOR, next, previous); else await files.create(CURSOR, next);
       previous = next;
@@ -113,28 +111,32 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
         if (!await unchanged()) return { state: "configuration_changed", sent };
         {
           failures = Math.min(10, failures + 1);
+          const reason: UploadFailureReason = error instanceof DiagnosticHttpError && error.status >= 400 && error.status <= 599
+            ? `UPLOAD_HTTP_${error.status}` as UploadFailureReason
+            : error instanceof DiagnosticTimeoutError ? error.code
+            : error instanceof Error && error.name === "AbortError" ? "UPLOAD_TIMEOUT_RESPONSE"
+            : error instanceof Error && ["UPLOAD_ACK_MISMATCH", "UPLOAD_RESPONSE_LIMIT", "UPLOAD_RESPONSE_INVALID", "UPLOAD_PROXY_INVALID"].includes(error.message)
+            ? error.message as UploadFailureReason : "UPLOAD_NETWORK_OR_RESPONSE";
           await save({ epoch: diagnostics.upload_epoch, positions, failures,
-            next_attempt: Date.now() + Math.min(3_600_000, 30_000 * 2 ** (failures - 1)) });
+            next_attempt: Date.now() + Math.min(3_600_000, 30_000 * 2 ** (failures - 1)),
+            last_error: reason, last_failed_at: new Date().toISOString() });
         }
         const writer = new DiagnosticWriter(settings.home, configuration);
         if (error instanceof DiagnosticTimeoutError || error instanceof Error && error.name === "AbortError") {
           const reason = error instanceof DiagnosticTimeoutError ? error.code : "UPLOAD_TIMEOUT";
           await recordTimeout(writer, reason, performance.now() - started, queue.pages.slice(pageIndex), queue.pending, failures);
         } else {
-          const reason = error instanceof Error && (/^UPLOAD_HTTP_[1-5][0-9]{2}$/.test(error.message)
-            || ["UPLOAD_ACK_MISMATCH", "UPLOAD_RESPONSE_LIMIT", "UPLOAD_RESPONSE_INVALID", "UPLOAD_PROXY_INVALID"].includes(error.message))
-            ? error.message : "UPLOAD_NETWORK_OR_RESPONSE";
-          await writer.record("telemetry.gap", { outcome: "degraded", reason });
+          await writer.record("telemetry.gap", { outcome: "degraded", reason: error instanceof DiagnosticHttpError ? `UPLOAD_HTTP_${error.status}` : "UPLOAD_NETWORK_OR_RESPONSE" });
         }
         return { state: "unavailable", sent };
       } finally { clearTimeout(timer); }
       if (!await unchanged()) return { state: "configuration_changed", sent };
       positions = page.positions; failures = 0;
-      await save({ epoch: diagnostics.upload_epoch, positions, failures: 0, next_attempt: 0 });
+      await save({ epoch: diagnostics.upload_epoch, positions, failures: 0, next_attempt: 0, last_error: null, last_failed_at: null });
     }
     if (!await unchanged()) return { state: "configuration_changed", sent };
     await save({ epoch: diagnostics.upload_epoch, failures: 0, next_attempt: 0,
-      positions: queue.positions });
+      positions: queue.positions, last_error: null, last_failed_at: null });
     if (rejected || queue.invalid || omitted) await bestEffort(() => new DiagnosticWriter(settings.home, configuration).record("telemetry.gap", {
       outcome: "degraded", reason: omitted ? "UPLOAD_V1_CONTEXT_OMITTED" : "UPLOAD_EVENTS_REJECTED",
       attributes: { selected_count: rejected + queue.invalid, candidate_count: omitted, transport: "cli" } }), 50);
