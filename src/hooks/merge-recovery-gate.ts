@@ -11,7 +11,7 @@ import type { DiagnosticContext } from "../observability/diagnostic-context.js";
 import { diagnosticAction } from "./diagnostic-context.js";
 
 /** 仅使用宿主传入的当前插件路径，逐项绑定项目、任务和已保存检查；不接受任意node脚本。 */
-function savedValidation(words: string[] | undefined, input: NativeHookInput, binding: WorktreeBinding, task: Task, pluginRoot?: string) {
+export function savedValidation(words: string[] | undefined, input: NativeHookInput, binding: WorktreeBinding, task: Task, pluginRoot?: string) {
   if (!pluginRoot || !words || words.length !== 10 || !["node", process.execPath].includes(words[0] ?? "") || !words[1]
     || ![resolve(pluginRoot, "runtime/cli.mjs"), resolve(pluginRoot, "dist/src/cli.js")].includes(words[1])
     || words[2] !== "validation" || words[3] !== "run") return false;

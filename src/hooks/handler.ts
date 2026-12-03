@@ -19,6 +19,8 @@ import { bestEffort } from "../runtime/best-effort.js";
 import { AppError } from "../domain/error.js";
 import { resolveWriteTargets } from "./write-targets.js";
 import type { DiagnosticContext } from "../observability/diagnostic-context.js";
+import { isBootstrapCommand, canBootstrap } from "./bootstrap-gate.js";
+import { inspectEnrolledProject } from "../project-enrollment.js";
 
 /** 会话入口在 stdout 成功后提交本批事件；没有实际输出上下文时省略交付事件。 */
 export type FlushSessionDiagnostics = (emitted?: DiagnosticRecordInput) => Promise<void>;
@@ -161,9 +163,17 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     const workflow = resolve(pluginRoot, "skills/project-dev/SKILL.md");
     const router = `Project Dev Agent 自动参与入口。项目：${project}。仅在授权修改时读取 ${workflow}。首次接入用 project_prepare(apply:true)，新需求用 project_context 查询依据并建任务，同一需求续接用 task_check(mode:"resume")；交付前执行完整审查。`;
     let binding;
+    const bootstrap = input.hook_event_name === "PreToolUse" && isBootstrapCommand(input);
     try { binding = await new PluginSettings(settings.home).bind(project, value => Object.assign(diagnostic, value)); }
     catch (error) {
       if (!hasCode(error, "PLUGIN_NOT_CONFIGURED") && !hasCode(error, "PROJECT_NOT_ENROLLED")) throw error;
+      // 自动逐项目模式允许先建立首个提交。显式工作范围错误不会进入此分支。
+      if (bootstrap) binding = (await inspectEnrolledProject(project)).binding;
+      if (binding && await canBootstrap(binding)) {
+        diagnostic.stage = "ready"; diagnostic.decision = "allow"; diagnostic.required_action = "none";
+        await record("hook.finished", { ...event, project, reason: "REPOSITORY_BOOTSTRAP", duration: performance.now() - started });
+        return await complete({});
+      }
       diagnostic.decision = input.hook_event_name === "PreToolUse" ? "deny" : "incomplete"; diagnostic.required_action = "prepare"; diagnostic.cause_code = diagnosticCause(error);
       await record("hook.finished", { ...event, project, outcome: write ? "incomplete" : "ok", reason: "PROJECT_SETUP_REQUIRED", duration: performance.now() - started });
       return input.hook_event_name === "PreToolUse"
@@ -171,6 +181,11 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
         : await complete({ hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: `${router}\n当前项目尚未接入，project_prepare(apply:true) 仅登记当前 Git 根目录并保留其他项目记录；不会把父目录加入范围。显式设置的工作范围仍须遵守。` } });
     }
     guard();
+    if (bootstrap && await canBootstrap(binding)) {
+      diagnostic.stage = "ready"; diagnostic.decision = "allow"; diagnostic.required_action = "none";
+      await record("hook.finished", { ...event, project, reason: "REPOSITORY_BOOTSTRAP", duration: performance.now() - started });
+      return await complete({});
+    }
     if (input.hook_event_name === "PreToolUse") {
       stage = "guard";
       const result = await checkProjectWrite(input, binding, interaction, settings.home, pluginRoot, diagnostic, targets, targetResolution);

@@ -38,7 +38,7 @@ export async function resolveRecoverySource(binding: WorktreeBinding, reference:
 
 export async function captureMergeRecovery(binding: WorktreeBinding, source?: string): Promise<MergeRecovery> {
   const merge_head = await mergeHead(binding), conflicts = await unmergedEntries(binding);
-  if (!merge_head || !conflicts.length)
+  if (!binding.head || !merge_head || !conflicts.length)
     throw new AppError("MERGE_RECOVERY_NOT_REQUIRED", "当前没有 Git merge 的未合并文件；普通开发使用常规任务，rebase/cherry-pick 不套用 merge 恢复权限");
   const recovery = MergeRecoverySchema.parse({ version: 1, head: binding.head, merge_head, conflicts,
     ...(source ? { source: { reference: source, commit: await resolveRecoverySource(binding, source) } } : {}) });
@@ -51,6 +51,7 @@ export async function assertMergeRecovery(binding: WorktreeBinding, recovery: Me
   const current = await bindWorktree(binding.root), merge_head = await mergeHead(binding), conflicts = await unmergedEntries(binding);
   if (current.repo_identity !== binding.repo_identity || current.branch !== binding.branch)
     throw new AppError("MERGE_RECOVERY_CHANGED", "冲突恢复的仓库或分支已变化，请保留任务并重新核对");
+  if (current.head === null) throw new AppError("MERGE_RECOVERY_CHANGED", "冲突恢复任务的提交已不可用，请核对仓库状态");
   let completed = false;
   if (merge_head !== recovery.merge_head || current.head !== recovery.head) {
     const parents = gitLine((await readGit(binding.root, ["show", "-s", "--format=%P", current.head])).stdout).split(" ");

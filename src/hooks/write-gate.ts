@@ -7,7 +7,8 @@ import { Interaction, interactionOwner, type InteractionContext } from "../workf
 import { checkWriteReferences } from "../quality/implementation-basis.js";
 import { denyWrite, type NativeHookInput } from "./contracts.js";
 import { projectTool, toolArguments, toolCommandDecision, writeKind } from "./tool-policy.js";
-import { mergeRecoveryWrite } from "./merge-recovery-gate.js";
+import { mergeRecoveryWrite, savedValidation } from "./merge-recovery-gate.js";
+import { singleCommand, shellDialect } from "./shell-policy.js";
 import type { DiagnosticContext } from "../observability/diagnostic-context.js";
 import { diagnosticAction, diagnosticCause } from "./diagnostic-context.js";
 import { modificationScope } from "../quality/business-plan.js";
@@ -117,12 +118,16 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   }
   const modelScope = plan ? modificationScope(plan) : undefined;
   const planned = task.change_items.filter(item => item.action === "modify").map(item => item.target_path);
+  // 普通任务与冲突恢复共用同一验证入口核验，绑定当前项目、任务和已保存检查。
+  // 验证可能在首次修改前运行，不以存在修改清单作为执行已有测试的前置条件。
+  const args = toolArguments(input);
+  const validation = kind === "shell" && savedValidation(singleCommand(args?.cmd ?? args?.command, shellDialect(input.cwd, args?.shell)), input, binding, task, pluginRoot);
   diagnostic.stage = "target"; diagnostic.planned_count = Math.min(planned.length, 500);
   if (!planned.length) diagnostic.target_scope = "unplanned";
-  if (!planned.length) return stop("WRITE_SCOPE_REQUIRED", "先用 task_update.change_items 记录本次修改位置、原因和相关验收，保留已有 ID。");
+  if (!planned.length && !validation) return stop("WRITE_SCOPE_REQUIRED", "先用 task_update.change_items 记录本次修改位置、原因和相关验收，保留已有 ID。");
   // 合并恢复任务中的 validation run 已由 mergeRecoveryWrite 按任务、项目和检查 ID
   // 精确核验，不能再次被普通 shell 未知目标规则拦截。其他动态 shell 写入仍然拒绝。
-  if (targetResolution === "unknown" && !task.workspace_baseline?.merge_recovery)
+  if (targetResolution === "unknown" && !task.workspace_baseline?.merge_recovery && !validation)
     return stop("WRITE_TARGET_UNKNOWN", "无法可靠识别 shell 写入目标。请拆成明确的单文件修改命令，或使用 apply_patch 并提供标准文件头。不能按未知目标放行。");
   if (kind === "patch" || targetResolution === "known") {
     const resolvedTargets = targets ?? [];

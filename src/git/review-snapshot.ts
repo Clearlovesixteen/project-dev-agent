@@ -11,7 +11,7 @@ import { assertMergeRecovery } from "./merge-recovery.js";
 /** 指纹覆盖完整有效工作区；任务路径另与接入内容比较，已有改动不冒充本轮成果。 */
 export async function reviewSnapshot(
   binding: WorktreeBinding,
-  baseline: string,
+  baseline: string | null,
   initial?: WorkspaceBaseline,
   options: { recovery?: MergeRecovery; allow_unmerged?: boolean } = {},
 ) {

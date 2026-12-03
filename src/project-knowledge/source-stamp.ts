@@ -6,7 +6,8 @@ import { z } from "zod";
 import { AppError } from "../domain/error.js";
 import { RelativePathSchema } from "../domain/common.js";
 import type { WorktreeBinding } from "../git/baseline.js";
-import { decodeGitOutput, gitLine, readGit } from "../git/command.js";
+import { decodeGitOutput, readGit } from "../git/command.js";
+import { readWorktreeHead } from "../git/baseline.js";
 
 const MAX_FILES = 10_000;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -22,7 +23,7 @@ export const SourceEntrySchema = z.object({
 export type SourceEntry = z.infer<typeof SourceEntrySchema>;
 
 export const SourceStampSchema = z.object({
-  schema_version: z.literal(1), repo_identity: z.string().min(1), worktree_root: z.string().min(1), head: z.string().regex(/^[a-f0-9]{40,64}$/),
+  schema_version: z.literal(1), repo_identity: z.string().min(1), worktree_root: z.string().min(1), head: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
   entries: z.array(SourceEntrySchema).max(MAX_FILES),
   // 配置文件可能刚从 Git 删除或暂时不可读，保留 null 让读取校验能够报告变化。
   configuration: z.array(z.object({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict()).max(200),
@@ -87,7 +88,7 @@ async function candidatePaths(binding: WorktreeBinding, options: { allowOverLimi
   const tracked = nulFields((await readGit(binding.root, ["ls-files", "-z"])).stdout);
   const untracked = nulFields((await readGit(binding.root, ["ls-files", "--others", "--exclude-standard", "-z"])).stdout);
   for (const path of [...tracked, ...untracked]) { if (excluded(path)) continue; addPath(paths, path); }
-  const diff = nulFields((await readGit(binding.root, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", binding.head, "--"])).stdout);
+  const diff = binding.head === null ? [] : nulFields((await readGit(binding.root, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", binding.head, "--"])).stdout);
   for (let index = 0; index < diff.length;) {
     const status = diff[index++]; const path = diff[index++];
     if (!status || !path) throw new AppError("GIT_OUTPUT_INVALID", "Git 差异记录无效");
@@ -140,7 +141,7 @@ async function readEntry(root: string, path: string, status: StatusKind[], total
 export function isConfigurationPath(path: string): boolean { return /(^|\/)(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|tsconfig(?:\.[^/]+)?\.json)$/.test(path); }
 
 async function capture(binding: WorktreeBinding, scope?: readonly string[], scopedStatuses = new Map<string, StatusKind[]>()): Promise<Capture> {
-  const beforeHead = gitLine((await readGit(binding.root, ["rev-parse", "--verify", "HEAD^{commit}"])).stdout);
+  const beforeHead = await readWorktreeHead(binding.root);
   const candidates = scope ? { paths: scope, statuses: scopedStatuses, statusRaw: Buffer.alloc(0), excludedCount: 0 }
     : await candidatePaths(binding);
   const total = { bytes: 0 }, entries: SourceEntry[] = [];

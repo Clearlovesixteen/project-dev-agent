@@ -177,6 +177,7 @@ export async function prepareProject(
     code: "PROJECT_STATUS",
     data: {
       project: binding.root,
+      git: { state: binding.head === null ? "unborn" : "committed", head: binding.head, branch: binding.branch },
       applied: apply,
       state_ignored: ignored,
       worktree_clean: clean,
@@ -212,6 +213,8 @@ export async function prepareProject(
           : "当前工作树活跃任务属于另一会话。保留原任务；同一需求的 UI/API 子任务请使用独立工作树并传入同一 requirement_group_id，不同需求由原会话显式挂起或使用独立工作树，不能自动接管。"
         : unmerged
         ? "读取冲突文件及双方修改后，以 task_open(task_kind:'merge_recovery') 建立仅覆盖当前冲突文件的恢复任务。仅用户明确要求用某来源整文件替换时传 resolution_source；手工结合双方修改时省略，不能把“以某分支为主”当成整文件覆盖授权。保留已有普通改动，不自动选择 ours/theirs。"
+        : binding.head === null && ignored
+        ? "当前仓库尚无提交，可直接扫描、查询依据并建立任务；任务会保存当前工作区内容作为起点。首次提交后重新核对结构索引，原始任务快照继续用于比较本轮增量。"
         : !clean && ignored
         ? "当前已有改动，task_open 会保存接入内容基线；继续开发时保留现有工作，不自动 stash、reset 或 commit。"
         : !ignored

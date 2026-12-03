@@ -3,7 +3,8 @@ import { posix } from "node:path";
 import { lstat } from "node:fs/promises";
 import { AppError } from "../domain/error.js";
 import { RelativePathSchema } from "../domain/common.js";
-import { readGit, decodeGitOutput, gitLine } from "../git/command.js";
+import { readGit, decodeGitOutput } from "../git/command.js";
+import { readWorktreeHead } from "../git/baseline.js";
 import type { WorktreeBinding } from "../git/index.js";
 import { ProjectFiles, hasCode } from "../storage/project-files.js";
 import { digest } from "../knowledge/document.js";
@@ -119,7 +120,7 @@ export function importCandidates(path: string, specifier: string, all: Set<strin
 export async function scanProject(binding: WorktreeBinding): Promise<ProjectMap> {
   const files = new ProjectFiles(binding.root), { config } = await loadConfig(files);
   const configBefore = await mapConfigHash(files, config);
-  const before = gitLine((await readGit(binding.root, ["rev-parse", "HEAD"])).stdout);
+  const before = await readWorktreeHead(binding.root);
   const paths = [...new Set(decodeGitOutput((await readGit(binding.root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"])).stdout).split("\0").filter(Boolean))].sort();
   // ls-files --cached 包含未暂存的删除。只排除 Git 在扫描开始时确认的删除，
   // 扫描期间消失的文件、权限问题及不安全路径仍报告为不完整，不能一律吞掉 ENOENT。
@@ -189,7 +190,7 @@ export async function scanProject(binding: WorktreeBinding): Promise<ProjectMap>
   // Failed/unsafe targets never become resolved cross-file evidence.
   const indexed = new Set(records.map((record) => record.path));
   for (const record of records) for (const entry of record.imports) if (entry.target && !indexed.has(entry.target)) entry.target = null;
-  if (gitLine((await readGit(binding.root, ["rev-parse", "HEAD"])).stdout) !== before) throw new AppError("PROJECT_SCAN_CHANGED", "扫描期间 HEAD 已变化，请重试");
+  if (await readWorktreeHead(binding.root) !== before) throw new AppError("PROJECT_SCAN_CHANGED", "扫描期间 HEAD 已变化，请重试");
   coverage.indexed = records.length;
   const config_hash = await mapConfigHash(files, config);
   if (configBefore !== config_hash || digest(JSON.stringify((await loadConfig(files)).config)) !== digest(JSON.stringify(config))) throw new AppError("PROJECT_SCAN_CHANGED", "扫描期间项目配置已变化，请重试");

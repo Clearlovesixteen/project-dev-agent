@@ -1,7 +1,7 @@
 import { digest } from "../knowledge/document.js";
 import { AppError } from "../domain/error.js";
 import type { WorktreeBinding } from "../git/index.js";
-import { gitLine, readGit } from "../git/command.js";
+import { readWorktreeHead } from "../git/baseline.js";
 import { loadConfig } from "../knowledge/config.js";
 import { ProjectFiles } from "../storage/project-files.js";
 import { LegacyContent, SavedLegacyModel, SavedModelV2, SavedModelV3, type RecordRequest, type SavedModel } from "./model-contracts.js";
@@ -35,7 +35,7 @@ export async function buildModel(files: ProjectFiles, binding: WorktreeBinding, 
   assertEnhancedModelWrites(request.schema_version === 3);
   const map = await readMap(files), { config } = await loadConfig(files);
   if (!map || map.scan_id !== request.scan_id || map.repo_identity !== binding.repo_identity || map.config_hash !== await mapConfigHash(files, config)
-    || map.head !== gitLine((await readGit(files.root, ["rev-parse", "HEAD"])).stdout)) {
+    || map.head !== await readWorktreeHead(files.root)) {
     throw new AppError("PROJECT_MAP_CHANGED", "记录模型前，请先读取当前配置、HEAD 和项目结构索引");
   }
   const index = await modelIndex(files), prior = existing.find((model) => model.id === request.id);

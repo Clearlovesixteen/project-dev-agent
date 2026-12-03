@@ -8,8 +8,23 @@ import { assertMergeRecovery } from "./merge-recovery.js";
 export interface WorktreeBinding {
   root: string;
   repo_identity: string;
-  head: string;
+  /** null 表示合法的尚无提交分支；仓库损坏或不可读仍抛出错误。 */
+  head: string | null;
   branch: string | null;
+}
+
+/** 分别核对提交、符号分支和引用是否存在，避免把损坏的 HEAD 误当成首次建库。 */
+export async function readWorktreeHead(root: string): Promise<string | null> {
+  const commit = await readGit(root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], [1]);
+  if (commit.exitCode === 0) {
+    const head = gitLine(commit.stdout);
+    assertObjectId(head);
+    return head;
+  }
+  const branch = await currentBranch(root);
+  if (branch !== null && (await readGit(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], [1])).exitCode === 1)
+    return null;
+  throw new AppError("GIT_HEAD_INVALID", "HEAD 未指向有效提交或合法的未提交分支，请核对仓库状态");
 }
 
 async function currentBranch(root: string): Promise<string | null> {
@@ -48,13 +63,7 @@ export async function bindWorktree(project: string): Promise<WorktreeBinding> {
     throw new AppError("WORKTREE_ROOT_REQUIRED", "请指定 Git 工作树的根目录，不能使用其内部子目录");
   }
 
-  let head: string;
-  try {
-    head = gitLine((await readGit(root, ["rev-parse", "--verify", "HEAD^{commit}"])).stdout);
-    assertObjectId(head);
-  } catch {
-    throw new AppError("NO_COMMITS", "工作树需要先有一次初始提交");
-  }
+  const head = await readWorktreeHead(root);
   return { root, repo_identity: commonDirectory, head, branch: await currentBranch(root) };
 }
 
@@ -85,7 +94,14 @@ export async function assertBaseline(binding: WorktreeBinding, task: Task): Prom
   if (current.branch !== task.baseline_branch) {
     throw new AppError("BASELINE_BRANCH_CHANGED", "当前分支与任务开始时的分支不同");
   }
+  // 无提交任务始终以完整工作区快照为起点；首次提交不会改写任务基线。
+  if (task.baseline_head === null) {
+    if (!task.workspace_baseline || task.workspace_baseline.merge_recovery)
+      throw new AppError("BASELINE_UNAVAILABLE", "无提交任务需要完整的工作区初始快照");
+    return;
+  }
   assertObjectId(task.baseline_head);
+  if (current.head === null) throw new AppError("BASELINE_UNAVAILABLE", "任务的提交基线已不可用，请核对当前仓库");
   // 两端相同且 HEAD 已由 Git 验证为提交，无需再次启动 Git 查询祖先关系。
   if (task.baseline_head !== current.head) {
     let result;

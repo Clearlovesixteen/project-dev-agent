@@ -6,8 +6,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const VERSION = "0.16.2";
-const ARCHIVE_SHA256 = "e0e74fcc80a13ee3146103c497c02bbf0076ad3e7c880436df062be6aa8ff0b3";
+const VERSION = "0.16.3";
+const ARCHIVE_SHA256 = "0fff4480315a9a87d70ca0ef62846273de01665928f5d59a90e6dade7e780a3f";
 const RUNTIME_FILES = ["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs"];
 
 function readField(buffer, start, length) {

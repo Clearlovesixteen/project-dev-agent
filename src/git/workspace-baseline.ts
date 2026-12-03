@@ -71,7 +71,7 @@ export async function captureWorkspaceBaseline(
 /** 读取保存的接入内容供原文依据和复用比较使用；没有覆盖项时才读取固定 Git 提交。 */
 export async function baselineContent(
   binding: WorktreeBinding,
-  head: string,
+  head: string | null,
   path: string,
   initial?: WorkspaceBaseline,
 ): Promise<string> {
@@ -95,6 +95,8 @@ export async function baselineContent(
       throw new AppError("WORKSPACE_BASELINE_CORRUPT", "接入内容哈希不一致");
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   }
+  // 初始快照之外的路径在无提交任务开始时不存在，不能回退读取首次提交的新内容。
+  if (head === null) return "";
   const meta = (
     await readGit(binding.root, ["ls-tree", head, "--", `:(literal)${path}`])
   ).stdout.toString("utf8");

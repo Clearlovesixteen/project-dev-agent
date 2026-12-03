@@ -2,8 +2,7 @@ import { implementationContext } from "../quality/implementation-context.js";
 import { ProjectFiles } from "../storage/project-files.js";
 import { digest } from "../knowledge/document.js";
 import { loadConfig } from "../knowledge/config.js";
-import { gitLine, readGit } from "../git/command.js";
-import { bindWorktree } from "../git/baseline.js";
+import { bindWorktree, readWorktreeHead } from "../git/baseline.js";
 import { ContextInput, type MapFile } from "./contracts.js";
 import { mapFiles, readMap } from "./store.js";
 import { excluded, mapConfigHash, safeSource } from "./scan.js";
@@ -41,7 +40,7 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
   if (request.paths.length && !paths.length) return { state: "paths_excluded", files: [], models: [], modules: [] };
   const entries = (await mapFiles(files, map)).filter((entry) => !excluded(entry.path, config));
   if (request.code_locations) {
-    const stale = gitLine((await readGit(files.root, ["rev-parse", "HEAD"])).stdout) !== map.head || await mapConfigHash(files, config) !== map.config_hash;
+    const stale = await readWorktreeHead(files.root) !== map.head || await mapConfigHash(files, config) !== map.config_hash;
     const locations = stale ? [] : await codeLocations(files, config, entries, request.code_locations);
     return { state: stale || locations.some(item => item.state === "stale") ? "needs_rescan" : locations.every(item => item.state === "resolved") ? "indexed" : "partial",
       files: [], models: [], modules: [], code_locations: locations,
@@ -123,7 +122,7 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
       // 已从索引移除的缺失来源需要修订模型；重复扫描不能恢复它。只有仍可读的未索引文件需要重扫。
       return await evidence.pathState(path, "") === "changed" ? "unindexed" : "missing_after_scan";
     }));
-    const stale = gitLine((await readGit(files.root, ["rev-parse", "HEAD"])).stdout) !== map.head
+    const stale = await readWorktreeHead(files.root) !== map.head
       || await mapConfigHash(files, config) !== map.config_hash || pathStates.some((state) => state !== "current" && state !== "missing_after_scan");
     return { state: stale ? "needs_rescan" : detail.status === "needs_review" ? "needs_review" : map.coverage.complete ? "indexed" : "partial", scan_id: map.scan_id,
       files: [], modules: [], models: [{ ...detail, ...(reviewOnly ? { review_only: true } : {}), ...(historical ? { historical_snapshot_id: request.model_snapshot_id } :
@@ -134,7 +133,7 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
       ...(request.rule_ids && !reviewOnly ? { business_checks: businessScenarios([detail]) } : {}),
       report: ".project-dev/local/understanding/report.html", limitations: "模型仍是候选。请核对当前源码、适用范围和待确认问题，不能把来源匹配当成业务结论已确认。" };
   }
-  const head = gitLine((await readGit(files.root, ["rev-parse", "HEAD"])).stdout);
+  const head = await readWorktreeHead(files.root);
   const stale = head !== map.head || await mapConfigHash(files, config) !== map.config_hash || fileResults.some((entry) => entry.source_state !== "current");
   if (projection && request.task_id && !stale && map.coverage.complete) {
     try { await addTaskLocations(projection, files.root, request.task_id, eligibleModels, knowledge, evidence, visible); }

@@ -151,7 +151,7 @@ export const TaskSchema = z
       .string()
       .max(4_096)
       .refine(isAbsolute, "工作树路径必须是绝对路径"),
-    baseline_head: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    baseline_head: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).nullable(),
     baseline_branch: TextSchema.nullable(),
     workspace_baseline: WorkspaceBaselineSchema.optional(),
     phase: z.enum(["active", "suspended", "closed", "aborted"]),
@@ -205,6 +205,8 @@ export const TaskSchema = z
   })
   .strict()
   .superRefine((task, ctx) => {
+    if (task.baseline_head === null && (!task.workspace_baseline || task.workspace_baseline.merge_recovery))
+      ctx.addIssue({ code: "custom", path: ["workspace_baseline"], message: "无提交任务必须保留完整的工作区初始快照，且不能作为合并恢复任务" });
     if (!!task.operation_key !== !!task.operation_fingerprint || task.operation_key && !task.owner)
       ctx.addIssue({ code: "custom", message: "幂等标识须同时保存需求指纹及所属会话" });
     for (const key of [

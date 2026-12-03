@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { devNull } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -36,7 +36,7 @@ function hasCode(code: string): (error: unknown) => boolean {
   return (error) => error instanceof AppError && error.code === code;
 }
 
-test("binding requires a committed worktree root and shares identity across linked worktrees", async (t) => {
+test("binding accepts an unborn branch and shares identity across linked worktrees", async (t) => {
   const fixture = await createGitFixture();
   t.after(fixture.cleanup);
   const binding = await bindWorktree(fixture.path);
@@ -51,7 +51,11 @@ test("binding requires a committed worktree root and shares identity across link
   const empty = join(fixture.root, "uncommitted");
   await mkdir(empty);
   await git(empty, ["init", "--template=", "--initial-branch=main"]);
-  await assert.rejects(bindWorktree(empty), hasCode("NO_COMMITS"));
+  const emptyRoot = await realpath(empty);
+  assert.deepEqual(await bindWorktree(empty), { root: emptyRoot, repo_identity: join(emptyRoot, ".git"), head: null, branch: "main" });
+  // 已有引用损坏时必须失败，不能按合法的首次建库状态放行。
+  await writeFile(join(empty, ".git", "refs", "heads", "main"), "not-an-object-id\n");
+  await assert.rejects(bindWorktree(empty));
   // POSIX 路径含换行时仍须准确区分工作树和共享 Git 目录。
   const linked = join(fixture.root, process.platform === "win32" ? "linked-worktree" : "linked\nworktree");
   await git(fixture.path, ["worktree", "add", "--detach", linked]);

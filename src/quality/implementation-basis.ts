@@ -19,7 +19,7 @@ import { referenceError, type ReferenceIssue } from "./reference-repair.js";
 
 type BasisReference = ImplementationBasisInput["references"][number];
 
-type ReferenceBaseline = { binding: WorktreeBinding; head: string; workspace: WorkspaceBaseline | undefined };
+type ReferenceBaseline = { binding: WorktreeBinding; head: string | null; workspace: WorkspaceBaseline | undefined };
 type ReferenceConfig = Awaited<ReturnType<typeof loadConfig>>["config"];
 
 function containsQuote(text: string, reference: BasisReference) {
@@ -51,7 +51,7 @@ async function referenceState(files: ProjectFiles, config: ReferenceConfig, refe
 /** 这里只核验引用原文，不把文件名、相似度或引用格式有效当作理解了项目。 */
 export async function recordImplementationBasis(
   binding: WorktreeBinding,
-  head: string,
+  head: string | null,
   basis: ImplementationBasisInput,
   acceptanceIds: string[],
   initial?: WorkspaceBaseline,

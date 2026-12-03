@@ -19,7 +19,7 @@ export const ModuleSnapshotSchema = z.object({
   // provenance 只说明快照由哪个工作树、哪个源码状态产生，不参与“是否适用”的裁决。
   // 设为可选以兼容 0.13.6 之前已经写入的本地知识对象。
   provenance: z.object({
-    repo_identity: z.string().min(1), worktree_id: HASH, head: z.string().regex(/^[a-f0-9]{40,64}$/),
+    repo_identity: z.string().min(1), worktree_id: HASH, head: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
     source_stamp_id: HASH, recorded_at: z.string().datetime({ offset: true }),
   }).strict().optional(),
   // 0.15.1 及更早快照没有可信度字段，读取时按 candidate 迁移。

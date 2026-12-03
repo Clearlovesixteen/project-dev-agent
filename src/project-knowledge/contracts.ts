@@ -35,7 +35,7 @@ export const ProjectKnowledgeApplyReceiptSchema = z.object({
   operation_id: z.string().min(1).max(200),
   repo_identity: z.string().min(1),
   worktree_id: HASH,
-  head: z.string().regex(/^[a-f0-9]{40,64}$/),
+  head: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
   source_stamp_id: HASH,
   snapshot_id: HASH,
   task_id: z.string().min(1).max(200),
