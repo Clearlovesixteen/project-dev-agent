@@ -1,3 +1,4 @@
+import { allowedLimits } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, webcrypto } from "node:crypto";
@@ -17,7 +18,7 @@ async function setup(t: test.TestContext) {
   const batch = { schema_version: 1, batch_id: createHash("sha256").update(JSON.stringify(events)).digest("hex"), events };
   const stored = new Map<string, unknown[]>(), keys: string[] = []; let blocked = "", failed = false;
   const limiter = { limit: async ({ key }: { key: string }) => { keys.push(key); return { success: !blocked || !key.startsWith(blocked) }; } };
-  const env = { WRITE_TOKEN: "private-owner-write-token", PUBLIC_SOURCE_LIMIT: limiter, PUBLIC_TOTAL_LIMIT: limiter,
+  const env = { PUBLIC_SOURCE_LIMIT: limiter, PUBLIC_TOTAL_LIMIT: limiter,
     DIAGNOSTICS_DB: { prepare: (_sql: string) => ({ bind: (...values: unknown[]) => ({ values, run: async () => ({}) }) }),
       batch: async (rows: { values: unknown[] }[]) => { if (failed) throw new Error("private database error");
         for (const row of rows) stored.set(`${row.values[0]}:${row.values[1]}`, row.values); return []; } } };
@@ -31,7 +32,10 @@ async function setup(t: test.TestContext) {
 
 test("公开标识只写公开入口，不能用于私有入口、读数据或绕过字段白名单", async t => {
   const { batch, send, stored } = await setup(t);
-  assert.equal((await send(batch, { path: "/events" })).status, 401);
+  for (const path of ["/events", "/events/v2"]) {
+    for (const token of [PUBLISHED_DIAGNOSTICS.ingest_key, "private-owner-write-token"])
+      assert.equal((await send(batch, { path, token })).status, 404);
+  }
   assert.equal((await send(batch, { token: "not-the-public-identifier" })).status, 401);
   assert.equal((await send(undefined, { method: "GET" })).status, 404);
   assert.equal((await send(batch, { path: "/admin" })).status, 404);
@@ -43,16 +47,16 @@ test("公开标识只写公开入口，不能用于私有入口、读数据或�
   assert.ok(!JSON.stringify([...stored.values()]).includes("192.0.2.17"));
 });
 
-test("公开上报确认后可安全重试，数据库失败不能假确认，私有旧客户端继续使用原入口", async t => {
+test("公开上报确认后可安全重试，数据库失败不能假确认", async t => {
   const { batch, send, stored } = await setup(t);
   assert.equal((await send()).status, 200); assert.equal((await send()).status, 200); assert.equal(stored.size, 1);
-  assert.equal((await send(batch, { path: "/events", token: "private-owner-write-token" })).status, 200);
+  assert.equal((await send(batch, { path: "/events", token: "private-owner-write-token" })).status, 404);
   const failing = await setup(t); failing.fail();
   const response = await failing.send(); assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { code: "COLLECTOR_UNAVAILABLE" }); assert.equal(failing.stored.size, 0);
 });
 
-test("来源、安装与总量限流均先于入库，限流器缺失时关闭公开接收但保留私有入口", async t => {
+test("来源、安装与总量限流均先于入库，限流器缺失时保留待重试状态", async t => {
   for (const prefix of ["source:", "install:", "public-diagnostics"]) {
     const { send, stored, block, keys } = await setup(t); block(prefix);
     const response = await send(); assert.equal(response.status, 429); assert.equal(response.headers.get("Retry-After"), "60");
@@ -61,14 +65,14 @@ test("来源、安装与总量限流均先于入库，限流器缺失时关闭�
   }
   const { batch, send, stored } = await setup(t);
   assert.equal((await send(batch, { missingLimits: true })).status, 503); assert.equal(stored.size, 0);
-  assert.equal((await send(batch, { missingLimits: true, path: "/events", token: "private-owner-write-token" })).status, 200);
+  assert.equal((await send(batch, { missingLimits: true, path: "/events", token: "private-owner-write-token" })).status, 404);
 });
 
 test("接收端区分永久坏正文和暂时故障，按客户端能力返回超限状态", async () => {
-  const token = "isolated-private-test-token";
-  const send = (body: BodyInit | null, negotiated: boolean) => worker.fetch(new Request("https://collector.test/events/v2", {
+  const token = PUBLISHED_DIAGNOSTICS.ingest_key;
+  const send = (body: BodyInit | null, negotiated: boolean) => worker.fetch(new Request("https://collector.test/public/events/v2", {
     method: "POST", headers: {Authorization: "Bearer " + token, "Content-Type": "application/json",
-      ...(negotiated ? {"X-PDA-Error-Format":"2"} : {})}, body }), { WRITE_TOKEN: token } as Parameters<typeof worker.fetch>[1]);
+      ...(negotiated ? {"X-PDA-Error-Format":"2"} : {})}, body }), { ...allowedLimits, DIAGNOSTICS_DB: { prepare() { throw new Error("unexpected D1 write"); }, batch: async () => [] } });
   for (const body of [null, "{", new Uint8Array([255])]) assert.equal((await send(body, true)).status, 400);
   assert.equal((await send("x".repeat(220001), false)).status, 400);
   assert.equal((await send("x".repeat(220001), true)).status, 413);

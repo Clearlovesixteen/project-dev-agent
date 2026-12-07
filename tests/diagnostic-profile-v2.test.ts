@@ -1,3 +1,4 @@
+import { allowedLimits, capturePublishedUpload } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomUUID, webcrypto } from "node:crypto";
@@ -17,7 +18,7 @@ import { PUBLISHED_DIAGNOSTICS } from "../src/runtime/published-diagnostics.js";
 import worker from "../tools/diagnostics-collector/worker.js";
 
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", { value: webcrypto });
-const token = "isolated-diagnostic-profile-token";
+const token = PUBLISHED_DIAGNOSTICS.ingest_key;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function example(): TelemetryEvent {
   return DiagnosticEvent.parse({ schema_version: 1, event_id: randomUUID(), occurred_at: new Date().toISOString(), upload_epoch: randomUUID(),
@@ -28,12 +29,12 @@ function example(): TelemetryEvent {
 }
 function collector() {
   const stored = new Map<string, unknown>(); let fail = false;
-  const env = { WRITE_TOKEN: token, DIAGNOSTICS_DB: {
+  const env = { ...allowedLimits, DIAGNOSTICS_DB: {
     prepare: (_sql: string) => ({ bind: (...values: unknown[]) => ({ values, run: async () => ({}) }) }),
     batch: async (rows: { values: unknown[] }[]) => { if (fail) throw new Error("private-database-message");
       for (const { values } of rows) stored.set(`${values[0]}:${values[1]}`, JSON.parse(values[7] as string)); return []; },
   } };
-  const send = (events: unknown[], v2 = true, batchId = hash(events)) => worker.fetch(new Request(`https://collector.example/events${v2 ? "/v2" : ""}`, {
+  const send = (events: unknown[], v2 = true, batchId = hash(events)) => worker.fetch(new Request(`https://collector.example/public/events${v2 ? "/v2" : ""}`, {
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({ schema_version: v2 ? 2 : 1, batch_id: batchId, ...(v2 ? { install_id: (events[0] as TelemetryEvent).install_id } : {}), events }),
   }), env as never);
@@ -52,9 +53,9 @@ async function receiver(t: test.TestContext, handle: (path: string, batch: Wire,
     try { await handle(path, batch, response, calls.length); } catch { response.statusCode = 500; response.end(); }
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening"); t.after(() => { server.closeAllConnections(); server.close(); });
+  capturePublishedUpload(t, server);
   const settings = new RuntimeSettings(home), writer = new DiagnosticWriter(home);
-  await settings.configure({ apply: true, expected_revision: null, diagnostics: { local: true, upload: true, notice_version: DIAGNOSTIC_NOTICE,
-    endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}/events`, write_token: token } });
+  await settings.configure({ apply: true, expected_revision: null, diagnostics: { local: true, upload: true, notice_version: DIAGNOSTIC_NOTICE } });
   const config = await settings.current(), day = new Date().toISOString().slice(0, 10), eventFile = join(home, EVENT_DIRECTORY, `${day}.jsonl`);
   await mkdir(join(home, EVENT_DIRECTORY), { recursive: true });
   const event = { ...example(), upload_epoch: config.diagnostics.upload_epoch! }, events = (count: number) => Array.from({ length: count }, () => ({ ...event, event_id: randomUUID() }));
@@ -109,7 +110,7 @@ test("公开v2入口保持鉴权和三层限流，逐项拒绝也不能绕过入
   const send = (path = "/public/events/v2", requestToken: string = PUBLISHED_DIAGNOSTICS.ingest_key) => worker.fetch(new Request(`https://collector.example${path}`, {
     method: "POST", headers: { Authorization: `Bearer ${requestToken}`, "Content-Type": "application/json", "CF-Connecting-IP": "192.0.2.19" }, body: JSON.stringify(batch),
   }), env as never);
-  assert.equal((await send("/events/v2")).status, 401); assert.equal((await send(undefined, "invalid-public-key")).status, 401);
+  assert.equal((await send("/events/v2")).status, 404); assert.equal((await send(undefined, "invalid-public-key")).status, 401);
   for (const prefix of ["source:", "install:", "public-diagnostics"]) {
     blocked = prefix; const response = await send(); assert.equal(response.status, 429); assert.equal(response.headers.get("Retry-After"), "60");
     assert.equal(s.stored.size, 0); assert.ok(keys.some(key => key.startsWith(prefix)));
@@ -123,7 +124,7 @@ test("真实上传v2页的拒绝摘要先保存，再推进后续页且保留本
   const s = await receiver(t, (_path, batch, response, call) => v2Ack(response, batch, call === 1 ? 0 : -1));
   const events = s.events(55); await s.set(events);
   const result = await uploadDiagnostics(s.home); assert.equal(result.state, "partial"); assert.equal(result.sent, 54); assert.equal(result.rejected, 1);
-  assert.deepEqual(s.calls.map(call => [call.path, call.batch.events.length]), [["/events/v2", 50], ["/events/v2", 5]]);
+  assert.deepEqual(s.calls.map(call => [call.path, call.batch.events.length]), [["/public/events/v2", 50], ["/public/events/v2", 5]]);
   const ledger = await s.receipts(); assert.equal(ledger.records.length, 1); assert.deepEqual(ledger.records[0].rejected, [{ index: 0, reason: "EVENT_SCHEMA" }]);
   assert.ok(Object.values((await s.cursor()).positions).includes(55)); assert.ok((await readFile(s.eventFile, "utf8")).includes('"command_family":"number_lines"'));
   assert.ok(!JSON.stringify(ledger).includes('"context"')); assert.ok(!JSON.stringify(ledger).includes(token));
@@ -137,7 +138,7 @@ test("旧worker仅404/405时同预算降级一次，严格v1投影且明确记�
     });
     await s.set(s.events(101)); const result = await uploadDiagnostics(s.home);
     assert.equal(result.state, "partial"); assert.equal(result.sent, 101); assert.equal(result.omitted, 101);
-    assert.deepEqual(s.calls.map(call => call.path), ["/events/v2", "/events", "/events", "/events"]);
+    assert.deepEqual(s.calls.map(call => call.path), ["/public/events/v2", "/public/events", "/public/events", "/public/events"]);
     assert.ok(s.calls.slice(1).every(call => call.batch.events.every(event => LegacyDiagnosticEvent.safeParse(event).success)));
     const ledger = await s.receipts(); assert.equal(ledger.records.reduce((sum: number, item: any) => sum + item.omitted_detail_count, 0), 101);
     // 摘要是游标推进前的同步事实；附加gap只占50ms预算，允许后台写入稍后收尾。

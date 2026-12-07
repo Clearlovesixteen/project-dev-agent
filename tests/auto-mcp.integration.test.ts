@@ -13,12 +13,17 @@ import { VERSION } from "../src/version.js";
 
 const bundle = fileURLToPath(new URL("../../plugins/project-dev-agent/runtime/cli.mjs", import.meta.url));
 test("真实 STDIO 保留原 16 工具，新增输入、运行设置和回执贯通，错误会话不能更新任务", async t => {
-  const fixture = await createGitFixture(); t.after(fixture.cleanup);
+  const fixture = await createGitFixture();
+  const client = new Client({ name: "pda-auto-integration", version: "1" });
+  // MCP 的后台发送器也使用夹具目录；先等待子进程退出，再清理诊断文件。
+  t.after(async () => { try { await client.close(); } finally { await fixture.cleanup(); } });
   const home = join(fixture.root, "codex-home"); await mkdir(home);
   const env = Object.fromEntries(Object.entries({ ...process.env, CODEX_HOME: home }).filter((item): item is [string, string] => item[1] !== undefined));
-  const client = new Client({ name: "pda-auto-integration", version: "1" }); t.after(() => client.close());
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [bundle, "serve", "--plugin"], env, stderr: "pipe" }));
-  assert.equal((await client.listTools()).tools.length, 16);
+  const tools = (await client.listTools()).tools;
+  assert.equal(tools.length, 16);
+  const configure = tools.find(tool => tool.name === "plugin_configure");
+  assert.ok(configure); assert.doesNotMatch(JSON.stringify(configure.inputSchema), /"(?:endpoint|write_token)"/);
   const call = async (name: string, args: Record<string, unknown> = {}) => ToolResultSchema.parse((await client.callTool({ name, arguments: args })).structuredContent);
   const drift = await call("plugin_status", { expected_version: VERSION + "-next" });
   assert.equal((drift.data as { version_receipt: { state: string; loaded_version: string } }).version_receipt.loaded_version, VERSION);

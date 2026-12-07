@@ -21,5 +21,4 @@ simple = { limit = 300, period = 60 }
 [triggers]
 crons = ["17 3 * * *"]
 
-# 写入令牌通过 wrangler secret put WRITE_TOKEN 配置，不能提交到 GitHub。
-# 私有 POST /events 与公开 POST /public/events 均只写；查看与导出使用维护者的账户权限。
+# 所有安装统一使用 /public/events（含 v2 协议）。查看与导出通过维护者的 D1 账户权限。

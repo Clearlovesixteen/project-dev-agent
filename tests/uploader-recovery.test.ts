@@ -1,3 +1,4 @@
+import { capturePublishedUpload } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -27,9 +28,9 @@ async function receiver(t: test.TestContext, handle: (batch: Batch, response: Se
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
+  capturePublishedUpload(t, server);
   const settings = new RuntimeSettings(home), writer = new DiagnosticWriter(home);
-  await settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: DIAGNOSTIC_NOTICE,
-    endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}/events`, write_token: "isolated-upload-recovery-token" } });
+  await settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: DIAGNOSTIC_NOTICE } });
   const cursor = join(home, "project-dev-agent/telemetry/upload.json");
   const record = async (count: number) => {
     for (let index = 0; index < count; index++) assert.equal(await writer.record("health.checked"), true);

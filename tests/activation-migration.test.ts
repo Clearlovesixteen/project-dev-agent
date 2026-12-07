@@ -1,3 +1,4 @@
+import { PUBLISHED_DIAGNOSTICS } from "../src/runtime/published-diagnostics.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -34,7 +35,7 @@ test("旧版无来源或明确 manual 升级后自动参与，不再询问切换
     const config = await s.settings.current();
     assert.equal(config.mode, "auto"); assert.equal(config.mode_origin, "upgrade");
     assert.notEqual(config.revision, s.prior.revision);
-    assert.deepEqual(config.diagnostics, s.prior.diagnostics);
+    assert.deepEqual(config.diagnostics, { ...s.prior.diagnostics, endpoint: null, write_token: null });
     assert.equal(await readFile(join(s.home, "project-dev-agent/settings.json"), "utf8"), workspace);
     assert.equal((await stat(s.path)).mode & 0o777, 0o600);
     assert.equal((await s.settings.status()).activation.state, "enabled");
@@ -57,7 +58,7 @@ test("多个启动并发迁移后保留同一模式和诊断设置，重试不�
   const s = await setup(t);
   await Promise.all(Array.from({ length: 8 }, () => s.run()));
   assert.equal((await s.settings.current()).mode, "auto");
-  assert.deepEqual((await s.settings.current()).diagnostics, s.prior.diagnostics);
+  assert.deepEqual((await s.settings.current()).diagnostics, { ...s.prior.diagnostics, endpoint: null, write_token: null });
   const migrated = await readFile(s.path, "utf8"); await s.run();
   assert.equal(await readFile(s.path, "utf8"), migrated);
 });
@@ -74,13 +75,15 @@ test("迁移记录可供维护者诊断，关闭远程上报不影响自动迁�
   assert.ok(!JSON.stringify(events).includes(s.fixture.path));
 });
 
-test("旧用户自定义远程接收端与原上传周期在模式升级中原样保留", async t => {
+test("旧私有接收端和上传周期随升级切换，激活模式独立迁移", async t => {
   const s = await setup(t);
   const diagnostics = { ...s.prior.diagnostics, local: true, upload: true, notice_version: DIAGNOSTIC_NOTICE,
     enabled_at: new Date().toISOString(), upload_epoch: randomUUID() };
   await writeFile(s.path, JSON.stringify({ ...s.prior, diagnostics })); await s.run();
   assert.equal((await s.settings.current()).mode, "auto");
-  assert.deepEqual((await s.settings.current()).diagnostics, diagnostics);
+  const actual = (await s.settings.current()).diagnostics;
+  assert.equal(actual.endpoint, PUBLISHED_DIAGNOSTICS.endpoint); assert.equal(actual.write_token, PUBLISHED_DIAGNOSTICS.ingest_key);
+  assert.equal(actual.upload, true); assert.notEqual(actual.upload_epoch, diagnostics.upload_epoch);
 });
 
 test("旧 auto 和 observe 保持模式，旧默认缺失 mode 按 manual 自动迁移", async t => {
@@ -90,7 +93,7 @@ test("旧 auto 和 observe 保持模式，旧默认缺失 mode 按 manual 自动
     assert.equal((await s.settings.current()).mode, mode ?? "auto");
     const original = await readFile(s.path, "utf8"); await s.run();
     assert.equal(await readFile(s.path, "utf8"), original);
-    assert.deepEqual((await s.settings.current()).diagnostics, s.prior.diagnostics);
+    assert.deepEqual((await s.settings.current()).diagnostics, { ...s.prior.diagnostics, endpoint: null, write_token: null });
   });
 });
 

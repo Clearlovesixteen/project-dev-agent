@@ -1,3 +1,4 @@
+import { publishedCollectorProxy } from "./helpers/published-collector-proxy.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -18,7 +19,9 @@ test("同一长驻打包 MCP 消费独立 Stop 写入的实际事件，无需重
   const f = await createGitFixture();
   t.after(f.cleanup);
   const home = await mkdtemp(join(tmpdir(), "pda-live-sender-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const client = new Client({ name: "persistent-upload-test", version: "1" });
+  // 先结束长驻 MCP 的后台写入，再删除安装目录。
+  t.after(async () => { try { await client.close(); } finally { await rm(home, { recursive: true, force: true }); } });
   const ids = new Set<string>();
   const receiver = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
@@ -43,7 +46,7 @@ test("同一长驻打包 MCP 消费独立 Stop 写入的实际事件，无需重
     receiver.closeAllConnections();
     receiver.close();
   });
-  const endpoint = "http://127.0.0.1:" + (receiver.address() as { port: number }).port + "/events";
+  const network = await publishedCollectorProxy(t, home, receiver);
   await new RuntimeSettings(home).configure({
     apply: true,
     expected_revision: null,
@@ -51,16 +54,12 @@ test("同一长驻打包 MCP 消费独立 Stop 写入的实际事件，无需重
     diagnostics: {
       upload: true,
       notice_version: DIAGNOSTIC_NOTICE,
-      endpoint,
-      write_token: "isolated-persistent-upload-test",
     },
   });
   const writer = new DiagnosticWriter(home);
   assert.ok(await writer.record("health.checked"));
-  const env = { ...process.env, CODEX_HOME: home } as Record<string, string>;
+  const env = { ...process.env, ...network, CODEX_HOME: home } as Record<string, string>;
   const bundle = fileURLToPath(new URL("../../plugins/project-dev-agent/runtime/", import.meta.url));
-  const client = new Client({ name: "persistent-upload-test", version: "1" });
-  t.after(() => client.close());
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,

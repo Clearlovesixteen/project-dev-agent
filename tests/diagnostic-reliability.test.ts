@@ -1,3 +1,4 @@
+import { capturePublishedUpload } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -132,9 +133,9 @@ test("一次有界发送可以清理多批积压，每批最多 50 条并在确�
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
+  capturePublishedUpload(t, server);
   await new RuntimeSettings(home).configure({ apply: true, expected_revision: null, diagnostics: {
-    upload: true, notice_version: DIAGNOSTIC_NOTICE,
-    endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}/events`, write_token: "isolated-regression-token" } });
+    upload: true, notice_version: DIAGNOSTIC_NOTICE } });
   for (let index = 0; index < 121; index++) await writer.record("health.checked");
   const result = await uploadDiagnostics(home, 1500);
   assert.equal(result.sent, 121);

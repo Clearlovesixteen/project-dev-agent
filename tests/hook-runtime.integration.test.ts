@@ -1,3 +1,4 @@
+import { capturePublishedUpload } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
@@ -155,9 +156,9 @@ test("Stop 先完整落盘并快速返回，下一次入口再消费收尾队列
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
+  capturePublishedUpload(t, server);
   await new RuntimeSettings(home).configure({ apply: true, expected_revision: null, diagnostics: {
-    upload: true, notice_version: DIAGNOSTIC_NOTICE,
-    endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}/events`, write_token: "isolated-hook-write-token" } });
+    upload: true, notice_version: DIAGNOSTIC_NOTICE } });
   await new DiagnosticWriter(home).record("health.checked", { reason: "ISOLATED_STOP_TEST" });
   const started = performance.now();
   const result = await run(home, JSON.stringify({ hook_event_name: "Stop", session_id: "isolated-stop", cwd: home }));

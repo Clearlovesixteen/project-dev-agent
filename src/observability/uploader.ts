@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DIAGNOSTIC_NOTICE, RuntimeSettings, runtimeFiles, type RuntimeConfig } from "../runtime/config.js";
+import { PUBLISHED_DIAGNOSTICS, usesPublishedCollector } from "../runtime/published-diagnostics.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 import { hasCode } from "../storage/project-files.js";
 import { DiagnosticWriter } from "./writer.js";
@@ -35,9 +36,10 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
   const settings = new RuntimeSettings(home);
   try {
     // 钩子已经读取过同一份运行设置时直接复用快照；独立 CLI 调用仍自行读取一次。
-    const diagnostics = (configuration ?? await settings.current()).diagnostics;
+    const { config } = await settings.migrateCollector(configuration ?? await settings.current());
+    const diagnostics = config.diagnostics;
     if (!diagnostics.local || !diagnostics.upload || diagnostics.notice_version !== DIAGNOSTIC_NOTICE
-      || !diagnostics.endpoint || !diagnostics.write_token || !diagnostics.upload_epoch) return { state: "disabled", sent: 0 };
+      || !usesPublishedCollector(diagnostics) || !diagnostics.upload_epoch) return { state: "disabled", sent: 0 };
     const files = await runtimeFiles(settings.home);
     await files.directory("project-dev-agent/telemetry");
     try { release = await acquireFileLock(files, "project-dev-agent/telemetry/upload.lock", "UPLOAD_BUSY"); }
@@ -58,12 +60,14 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
     // 复用已有失败计数，退避期间逐步减小批次，也能读取旧版保存的游标。
     const batchSize = Math.max(10, Math.floor(50 / 2 ** failures));
     const queue = await uploadQueue(files, diagnostics.upload_epoch, positions, batchSize);
-    transport = new DiagnosticTransport(diagnostics.endpoint);
+    // 网络目标固定在发布策略中，磁盘内容或未迁移的旧快照无法指定发送地址。
+    transport = new DiagnosticTransport(PUBLISHED_DIAGNOSTICS.endpoint);
     const sender = transport;
     const unchanged = async () => {
       const current = (await settings.read())?.diagnostics;
       if (!current) return false;
-      return current.local && current.upload && current.upload_epoch === diagnostics.upload_epoch && current.endpoint === diagnostics.endpoint && current.write_token === diagnostics.write_token;
+      return current.local && current.upload && current.notice_version === DIAGNOSTIC_NOTICE
+        && current.upload_epoch === diagnostics.upload_epoch && usesPublishedCollector(current);
     };
     for (const [pageIndex, page] of queue.pages.entries()) {
       if (!await unchanged()) return { state: "configuration_changed", sent };
@@ -74,7 +78,7 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
       const batchId = createHash("sha256").update(JSON.stringify(batch)).digest("hex");
       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), remaining);
       try {
-        const destination: UploadDestination = { endpoint: diagnostics.endpoint, token: diagnostics.write_token, signal: controller.signal, unchanged, legacyOnly };
+        const destination: UploadDestination = { endpoint: PUBLISHED_DIAGNOSTICS.endpoint, token: PUBLISHED_DIAGNOSTICS.ingest_key, signal: controller.signal, unchanged, legacyOnly };
         const { accepted, omitted: pageOmitted, rejected: pageRejected } = await sendPage(sender, destination, batch);
         legacyOnly = destination.legacyOnly;
         sent += accepted;

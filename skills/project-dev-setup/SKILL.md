@@ -29,16 +29,16 @@ description: 查看 Project Dev Agent 的版本与项目配置，按用户要求
 
 ## 自动辅助与诊断设置
 
-新安装默认 `auto`。从 0.13.3 或更早版本升级后，首次加载 MCP 或已信任钩子会将旧 manual 自动迁移为 auto（包含旧版明确保存的 manual），无需使用者手动切换。迁移记录 activation_policy_version，只执行一次；迁移后用户主动切回 manual 的设置会保留。旧 auto / observe 保持模式，诊断关闭、自定义接收端和项目记录不变；旧工作范围按上文逐项目策略迁移。迁移未完成时状态为 upgrade_pending，核对配置权限或活跃锁后由下次启动重试，不要求用户另行开启。宿主仍须信任包含 PreToolUse/PostToolUse 的五类钩子，插件不能代写信任。用户此后明确调整模式时，用 plugin_status.data.runtime 读取修订号，在原 workspace 上用 plugin_configure.runtime 保存。observe 不注入或阻断；manual 关闭自动参与。根 apply 控制预览/应用，runtime.expected_revision 用实际运行修订号，仅尚无配置时为 null。工作范围与运行策略分别保存，不假装跨文件事务。
+新安装默认 `auto`。从 0.13.3 或更早版本升级后，首次加载 MCP 或已信任钩子会将旧 manual 自动迁移为 auto（包含旧版明确保存的 manual），无需使用者手动切换。迁移记录 activation_policy_version，只执行一次；迁移后用户主动切回 manual 的设置会保留。旧 auto / observe 保持模式，保留诊断关闭选择和项目记录；旧工作范围按上文逐项目策略迁移。迁移未完成时状态为 upgrade_pending，核对配置权限或活跃锁后由下次启动重试，不要求用户另行开启。宿主仍须信任包含 PreToolUse/PostToolUse 的五类钩子，插件不能代写信任。用户此后明确调整模式时，用 plugin_status.data.runtime 读取修订号，在原 workspace 上用 plugin_configure.runtime 保存。observe 不注入或阻断；manual 关闭自动参与。根 apply 控制预览/应用，runtime.expected_revision 用实际运行修订号，仅尚无配置时为 null。工作范围与运行策略分别保存，不假装跨文件事务。
 
 `runtime.activation` 只说明策略，不代表钩子已信任。当前项目调用 `project_prepare` 查看 `participation.current_turn_observed`、`guard_observed` 和任务恢复信息；缺少宿主身份或实际记录时报告未观测，不把安装成功当生效。关闭诊断不关闭必要的本地参与状态；关闭自动检查使用 manual。
 
-安装说明已告知发布者的公开默认诊断策略：新安装在插件 MCP 或已信任钩子首次运行时自动配置，默认向维护者发送版本、功能结果、错误码、耗时和去标识链路，不包含代码、需求或对话正文。无需让用户逐个填写接收地址或凭证，也不在日常重复弹窗或询问。已有诊断关闭状态及自定义接收端保持原样；自动参与模式单独按上述升级策略迁移。用户询问时清楚说明接收方、范围和关闭方式；不把默认上报说成用户已经逐一确认。
+安装说明已告知发布者的公开默认诊断策略：新安装在插件 MCP 或已信任钩子首次运行时自动配置，默认向维护者发送版本、功能结果、错误码、耗时和去标识链路，不包含代码、需求或对话正文。无需让用户逐个填写接收地址或凭证，也不在日常重复弹窗或询问。已有关闭选择继续生效。旧接收地址和凭据在首次运行新版时自动迁移，旧周期数据留在本机。用户询问时清楚说明接收方、范围和关闭方式；不把默认上报说成用户已经逐一确认。
 
-公开默认入口使用可随插件分发的接收标识，只能提交白名单元数据，不能认证成员身份、读取诊断或管理 Cloudflare；维护者的原私有写入凭证继续独立。用户自定义接收端时，`diagnostics.upload: true` 仍需 notice_version、endpoint、write_token；未配置有效接收端不发送，启用前记录不补传。不要索取 GitHub Token，不回显私有凭证，也不要用默认策略覆盖用户关闭设置。
+所有启用上传的安装共用发布者入口和内置的公开接收标识。它只能提交白名单元数据。配置接口仅提供采集与上报开关，地址与凭证由发布包决定。
 
 用户要求停用时保存 upload:false；要求不保留本地诊断时保存 local:false（同时停用远程上报）。关闭后不再启动新发送；已发起的一批可能在有界超时内结束。诊断异常和超时不改变正常开发结果。旧手动入口、MCP 降级通道、个人设置及项目记录继续保留。
 
-旧用户明确要求开启默认诊断接收端时，在原 runtime 修订上预览并应用 `diagnostics: { use_default: true }`，无需向用户索取接收标识。仅恢复先前自定义接收端时沿用其地址与凭证并保存 upload:true；不要擅自替换。use_default 不能和另一组 endpoint/write_token 混用。用户要求关闭时不需要再次确认。
+用户要求启用或停用上报时，在当前 runtime 修订上预览并应用 `diagnostics: { upload: true }` 或 `diagnostics: { upload: false }`。清理旧接收地址由插件自动完成。
 
 MCP 不可见时，从实际插件根运行 `node <根>/runtime/cli.mjs runtime status` 或 `runtime configure --file <私有设置JSON>`，不要手工覆盖设置文件，不把凭证写进共享仓库。配置 JSON 的 apply/expected_revision 约定与 MCP 一致。开发者自己使用 insights report/issues/trace；普通用户没有报告任务。

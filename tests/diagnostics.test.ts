@@ -1,3 +1,5 @@
+import { PUBLISHED_DIAGNOSTICS } from "../src/runtime/published-diagnostics.js";
+import { capturePublishedUpload } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, readFile, writeFile, mkdir, symlink, rm } from "node:fs/promises";
@@ -23,13 +25,13 @@ test("测试进程继承环境目录时，隐式诊断保持静默，显式夹�
   assert.equal((await explicit.read()).events.length, 1);
 });
 
-test("诊断设置单独保存，缺少告知或接收端时拒绝远程上报，状态不返回凭证", async (t) => {
+test("诊断设置单独保存，只接受发布者入口并区分采集告知，状态不返回凭证", async (t) => {
   const root = await home(t), settings = new RuntimeSettings(root);
   assert.equal((await settings.status()).mode, "auto");
-  await assert.rejects(settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true } }), { code: "DIAGNOSTICS_SETUP_REQUIRED" });
+  await assert.rejects(settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: null } }), { code: "DIAGNOSTICS_SETUP_REQUIRED" });
   await settings.configure({ apply: true, expected_revision: null, mode: "auto", diagnostics: {
-    upload: true, notice_version: DIAGNOSTIC_NOTICE, endpoint: "https://example.test/events", write_token: "a-private-write-token" } });
-  assert.ok(!JSON.stringify(await settings.status()).includes("a-private-write-token"));
+    upload: true } });
+  assert.ok(!JSON.stringify(await settings.status()).includes(PUBLISHED_DIAGNOSTICS.ingest_key));
   assert.ok((await settings.current()).diagnostics.enabled_at);
   await assert.rejects(settings.configure({ apply: true, expected_revision: null, mode: "manual" }), { code: "RUNTIME_CHANGED" });
   await assert.rejects(readFile(join(root, "project-dev-agent/settings.json")), { code: "ENOENT" });
@@ -100,17 +102,17 @@ test("后台发送必须先启用，接收端确认后前移游标，关闭和�
   const root = await home(t), writer = new DiagnosticWriter(root), settings = new RuntimeSettings(root);
   let requests = 0, received = 0;
   const server = createServer(async (request, response) => {
-    requests++; assert.equal(request.headers.authorization, "Bearer a-private-write-token");
+    requests++; assert.equal(request.headers.authorization, "Bearer " + PUBLISHED_DIAGNOSTICS.ingest_key);
     const chunks = []; for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString()); received += body.events.length;
     response.setHeader("Content-Type", "application/json"); response.end(JSON.stringify({ batch_id: body.batch_id, acknowledged: body.events.length }));
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening"); t.after(() => { server.closeAllConnections(); server.close(); });
-  const address = server.address() as { port: number };
+  capturePublishedUpload(t, server);
   await writer.record("hook.received");
   assert.equal((await uploadDiagnostics(root)).state, "disabled"); assert.equal(requests, 0);
   await settings.configure({ apply: true, expected_revision: null, diagnostics: {
-    upload: true, notice_version: DIAGNOSTIC_NOTICE, endpoint: `http://127.0.0.1:${address.port}/events`, write_token: "a-private-write-token" } });
+    upload: true, notice_version: DIAGNOSTIC_NOTICE } });
   await writer.record("context.lookup", { attributes: { selected_count: 1 } });
   assert.equal((await uploadDiagnostics(root)).sent, 1); assert.equal(received, 1);
   assert.equal((await uploadDiagnostics(root)).sent, 0); assert.equal(requests, 1);
@@ -130,8 +132,8 @@ test("错误确认不推进队列并进入退避；关闭后重新启用只发�
     response.end(JSON.stringify({ batch_id: correct ? batch.batch_id : "wrong", acknowledged: batch.events.length }));
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening"); t.after(() => { server.closeAllConnections(); server.close(); });
-  const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}/events`;
-  await settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: DIAGNOSTIC_NOTICE, endpoint, write_token: "a-private-write-token" } });
+  capturePublishedUpload(t, server);
+  await settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: DIAGNOSTIC_NOTICE } });
   await writer.record("hook.received");
   assert.equal((await uploadDiagnostics(root)).state, "unavailable"); assert.equal(requests, 1);
   const failedHealth = (await settings.status()).diagnostics.upload_health;

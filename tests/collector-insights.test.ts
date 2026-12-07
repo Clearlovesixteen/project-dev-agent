@@ -1,3 +1,5 @@
+import { PUBLISHED_DIAGNOSTICS } from "../src/runtime/published-diagnostics.js";
+import { allowedLimits } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -15,7 +17,7 @@ async function setup(t: test.TestContext) {
   const home = await mkdtemp(join(tmpdir(), "pda-collector-")); t.after(() => rm(home, { recursive: true, force: true }));
   const writer = new DiagnosticWriter(home);
   await new RuntimeSettings(home).configure({ apply: true, expected_revision: null, diagnostics: { upload: true,
-    notice_version: DIAGNOSTIC_NOTICE, endpoint: "https://collector.example/events", write_token: "a-private-write-token" } });
+    notice_version: DIAGNOSTIC_NOTICE } });
   await writer.record("hook.received", { trace: "trace-one" });
   await writer.record("hook.finished", { trace: "trace-one", outcome: "degraded", reason: "HOOK_DEADLINE", duration: 1800 });
   const events = (await writer.read()).events;
@@ -24,8 +26,8 @@ async function setup(t: test.TestContext) {
   const db = { prepare: (_sql: string) => ({ bind: (...values: unknown[]) => ({ values, run: async () => ({}) }), run: async () => ({}) }),
     batch: async (statements: unknown[]) => { if (fail) throw new Error("db offline"); for (const statement of statements as { values: unknown[] }[]) {
       stored.set(`${statement.values[0]}:${statement.values[1]}`, statement.values[7]); } return []; } };
-  const env = { DIAGNOSTICS_DB: db as never, WRITE_TOKEN: "a-private-write-token" };
-  const send = (body: unknown = batch, authorization = "Bearer a-private-write-token") => worker.fetch(new Request("https://collector.example/events", {
+  const env = { ...allowedLimits, DIAGNOSTICS_DB: db as never };
+  const send = (body: unknown = batch, authorization = "Bearer " + PUBLISHED_DIAGNOSTICS.ingest_key) => worker.fetch(new Request("https://collector.example/public/events", {
     method: "POST", headers: { Authorization: authorization, "Content-Type": "application/json" }, body: JSON.stringify(body) }), env);
   return { writer, home, events, batch, stored, send, fail: () => { fail = true; } };
 }
@@ -65,5 +67,5 @@ test("开发者诊断用实际元数据聚类和关联，不将回执或空样�
   assert.equal(empty.hook_duration_ms.p95, null); assert.equal(empty.sample_events, 0); assert.equal(empty.coverage.invalid, 3);
   const html = renderInsights({ ...report, issues: [{ ...report.issues[0]!, key: "<script>alert('x')</script>" }] });
   assert.ok(!html.includes("<script>")); assert.ok(html.includes("&lt;script&gt;")); assert.ok(html.includes("default-src 'none'"));
-  assert.ok(!html.includes("a-private-write-token")); assert.ok(!html.includes(home));
+  assert.ok(!html.includes(PUBLISHED_DIAGNOSTICS.ingest_key)); assert.ok(!html.includes(home));
 });
