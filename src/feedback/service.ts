@@ -8,13 +8,7 @@ import { acquireFileLock } from "../storage/file-lock.js";
 import { digest } from "../knowledge/document.js";
 import { matchesPath } from "../knowledge/config.js";
 import { queryTerms } from "../understanding/retrieval.js";
-import {
-  belongsToProject,
-  discoverSessions,
-  historyHome,
-  parseSession,
-  sessionMeta,
-} from "../history/codex-reader.js";
+import { feedbackSource } from "./source.js";
 import {
   FeedbackInputSchema,
   FeedbackRecordSchema,
@@ -66,36 +60,7 @@ export async function recordFeedback(
         "FEEDBACK_SUPERSEDES",
         "只允许替代尚未被修订的本项目纠正",
       );
-    const home = await historyHome(codexHome),
-      inventory = await discoverSessions(home);
-    const matches = [];
-    for (const file of inventory.files) {
-      const meta = await sessionMeta(file);
-      if (
-        meta.internal ||
-        (input.source.session_id && meta.id !== input.source.session_id) ||
-        !(await belongsToProject(meta.cwd, binding.root))
-      )
-        continue;
-      const parsed = await parseSession(file, meta, binding.root);
-      for (const message of parsed.messages)
-        if (
-          message.role === "user" &&
-          (!input.source.message_id ||
-            message.id === input.source.message_id) &&
-          message.text.includes(input.source.quote)
-        )
-          matches.push(message);
-      if (matches.length > 1) break;
-    }
-    if (matches.length !== 1)
-      throw new AppError(
-        "FEEDBACK_SOURCE_INVALID",
-        matches.length
-          ? "用户原话命中多条消息，请明确session_id或message_id"
-          : "未找到当前项目的用户原话；不能用助手说明或其他项目记录代替",
-      );
-    const message = matches[0]!,
+    const message = await feedbackSource(binding.root, codexHome, input.source),
       source = {
         session: message.session,
         message_id: message.id,

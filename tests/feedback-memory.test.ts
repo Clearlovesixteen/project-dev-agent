@@ -251,3 +251,23 @@ test("摘要在读取反馈正文前检查数量预算；超过时不返回部�
   const full = await searchSupportContext(s.files, "请求", ["src/a.ts"], 3);
   assert.equal(full.feedback.state, "unavailable");
 });
+
+test("归档重复与无关坏日志不干扰唯一纠正，目标会话只有损坏副本时保留待确认", async t => {
+  const s = await setup(t);
+  const archive = join(s.home, "archived_sessions");
+  await mkdir(archive);
+  const original = await readFile(s.log, "utf8");
+  await writeFile(join(archive, "copy.jsonl"), original);
+  await writeFile(join(archive, "broken.jsonl"), "{");
+  assert.equal((await recordFeedback(s.binding, s.input, s.home)).source.session, "main");
+  await writeFile(s.log, original + "{\n");
+  await writeFile(join(archive, "copy.jsonl"), original + "{\n");
+  await assert.rejects(recordFeedback(s.binding, { ...s.input, id: "repair-test" }, s.home), /核验|不完整|未找到/);
+});
+
+test("归档中的同一原始消息出现两份不同正文，单侧命中原话也不能采信", async t => {
+  const s = await setup(t), original = await readFile(s.log,"utf8");
+  const archive = join(s.home,"archived_sessions"); await mkdir(archive);
+  await writeFile(join(archive,"copy.jsonl"),original.replace(s.input.source.quote,"后来改成新的表述。"));
+  await assert.rejects(recordFeedback(s.binding,s.input,s.home), /不同内容/);
+});

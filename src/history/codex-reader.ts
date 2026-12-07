@@ -15,6 +15,7 @@ function string(value: unknown): string { return typeof value === "string" ? val
 export interface SessionFile { path: string; relative: string; size: number; mtime: number }
 export interface SessionMeta { id: string; cwd: string; internal: boolean }
 export interface ParsedSession {
+  origins?: Map<string, string>;
   messages: HistoryMessage[]; user_messages: number; assistant_messages: number; attachment_messages: number;
   metadata_messages_excluded: number; duplicate_messages_excluded: number; redactions: number;
   diagnostics: { code: string; message: string }[];
@@ -153,8 +154,8 @@ function cleanBlock(raw: string): { text: string; context: string; attachment: b
   return { text, context, attachment };
 }
 
-export async function parseSession(file: SessionFile, meta: SessionMeta, project: string): Promise<ParsedSession> {
-  const result: ParsedSession = { messages: [], user_messages: 0, assistant_messages: 0, attachment_messages: 0,
+export async function parseSession(file: SessionFile, meta: SessionMeta, project: string, includeOrigins = false): Promise<ParsedSession> {
+  const result: ParsedSession = { ...(includeOrigins ? {origins:new Map<string,string>()} : {}), messages: [], user_messages: 0, assistant_messages: 0, attachment_messages: 0,
     metadata_messages_excluded: 0, duplicate_messages_excluded: 0, redactions: 0, diagnostics: [] };
   const seen = new Set<string>();
   const mirror = new Map<string, { origin: string; line: number; turn: string }>();
@@ -173,10 +174,14 @@ export async function parseSession(file: SessionFile, meta: SessionMeta, project
     visible += safe.text.length;
     if (visible > MAX_VISIBLE_TEXT) throw new AppError("HISTORY_TEXT_LIMIT", "单个会话的可见文本超过 1,200 万个字符");
     const parts = Math.ceil(safe.text.length / 3_000);
-    for (let part = 0; part < parts; part++) result.messages.push({
-      id: `msg-${digest(`${meta.id}:${identity}`).slice(0, 24)}-${part + 1}`, role, text: safe.text.slice(part * 3_000, (part + 1) * 3_000),
+    for (let part = 0; part < parts; part++) {
+      const id = `msg-${digest(`${meta.id}:${identity}`).slice(0, 24)}-${part + 1}`;
+      // 原始标识跨归档稳定，发生正文分歧时仍能识别为同一来源；仅反馈核验在内存中使用。
+      result.origins?.set(id, digest(JSON.stringify([meta.id, role, explicitId || line, part])));
+      result.messages.push({ id, role, text: safe.text.slice(part * 3_000, (part + 1) * 3_000),
       session: meta.id, file: file.relative, line, timestamp: string(record.timestamp), part: part + 1, parts,
-    });
+      });
+    }
     result[role === "user" ? "user_messages" : "assistant_messages"]++;
   };
   for await (const line of lines(file)) {
