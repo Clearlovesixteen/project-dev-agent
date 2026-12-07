@@ -3,7 +3,8 @@ import type { Task } from "../domain/task.js";
 import { AppError } from "../domain/error.js";
 import { ProjectFiles } from "../storage/project-files.js";
 import { validationRuns } from "./validation-store.js";
-import { validationPlanCurrent } from "./validation-plan.js";
+import { storedProofs } from "./validation-target.js";
+import { currentValidationChecks } from "./validation-plan.js";
 
 /** 文档修改可说明不适用；生产代码不能用空计划绕过真实检查。 */
 export const productionPath = (path: string) => !/\.(?:md|mdx|rst|txt|adoc|png|jpe?g|gif|webp|ico|pdf)$/i.test(path)
@@ -18,20 +19,25 @@ export async function validationReview(binding: WorktreeBinding, task: Task, sna
   const limitation = "运行记录由本地执行器生成，不能由 task_update 声明通过；同一电脑的文件所有者仍可改写本地资料。代码快照不覆盖忽略依赖、外部服务或运行中改后恢复的瞬时状态。检查成功不等于业务正确。";
   if (!plan) return { state: required && changed.some(productionPath) ? "missing" as const : required ? "not_applicable" as const : "legacy" as const,
     required, checks: [], limitation, reason: required && !changed.some(productionPath) ? "本次无生产代码改动；已有手工验收仍需逐项完成。" : undefined };
-  const planCurrent = await validationPlanCurrent(binding, plan);
+  const currentChecks = await currentValidationChecks(binding, plan, task.acceptance_criteria);
   if (!plan.plan.checks.length) return { state: changed.some(productionPath) ? "missing" as const : "not_applicable" as const,
     required, checks: [], plan_version: plan.version, reason: plan.plan.not_applicable_reason, limitation };
   const { runs, unfinished, truncated } = await validationRuns(new ProjectFiles(binding.root), task.id);
   // 旧计划中的进程也可能继续修改源码，不能被新计划的成功结果掩盖。
   const active = unfinished.some(item => alive(item.pid));
+  const files = new ProjectFiles(binding.root);
+  const byVersion = new Map(await Promise.all((task.validation_plans ?? []).map(async previous =>
+    [previous.version, await storedProofs(files, previous)] as const)));
   const checks = plan.plan.checks.map(check => {
+    const proof = byVersion.get(plan.version)?.[check.id];
+    const equivalent = (version: string) => version === plan.version || (!!proof && byVersion.get(version)?.[check.id] === proof);
     const candidates = runs.filter(run => run.task_id === task.id && run.repo_identity === binding.repo_identity && run.worktree_path === binding.root
-      && run.plan_version === plan.version && run.check_id === check.id).sort((a, b) => b.finished_at.localeCompare(a.finished_at) || b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
+      && equivalent(run.plan_version) && run.check_id === check.id).sort((a, b) => b.finished_at.localeCompare(a.finished_at) || b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
     const run = candidates[0];
-    const started = unfinished.filter(item => item.check_id === check.id && item.plan_version === plan.version)
+    const started = unfinished.filter(item => item.check_id === check.id && equivalent(item.plan_version))
       .sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
     const exact = run && run.command === check.command && JSON.stringify(run.args) === JSON.stringify(check.args) && run.cwd === check.cwd;
-    const state = !planCurrent ? "plan_stale" : active || started && (!run || started.started_at >= run.started_at) ? "unfinished" : !run ? "not_run" : !exact || run.start_snapshot !== snapshot || run.end_snapshot !== snapshot ? "stale" : run.state;
+    const state = !currentChecks.has(check.id) ? "plan_stale" : active || started && (!run || started.started_at >= run.started_at) ? "unfinished" : !run ? "not_run" : !exact || run.start_snapshot !== snapshot || run.end_snapshot !== snapshot ? "stale" : run.state;
     return { id: check.id, description: check.description, acceptance_ids: check.acceptance_ids, state, ...(run ? { run_id: run.id, exit_code: run.exit_code,
       log_reference: `.project-dev/local/validation/${task.id}/${run.id}.json`, output_truncated: run.output_truncated } : {}) };
   });

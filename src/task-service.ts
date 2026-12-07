@@ -23,7 +23,8 @@ import {
   implementationReviewActions,
   assertImplementationBasis,
 } from "./quality/implementation-basis.js";
-import { recordValidationPlan } from "./quality/validation-plan.js";
+import { criterionDefinition } from "./quality/validation-target.js";
+import { currentValidationChecks, recordValidationPlan } from "./quality/validation-plan.js";
 import { recordBusinessPlan } from "./quality/business-plan.js";
 import { assertBusinessPlan, businessPlanReview } from "./quality/business-plan-review.js";
 import {
@@ -511,7 +512,7 @@ export class TaskService {
               await recordValidationPlan(
                 current,
                 request.validation_plan,
-                request.acceptance_criteria.map((item) => item.id),
+                request.acceptance_criteria,
               ),
             ]
           : [],
@@ -755,7 +756,14 @@ export class TaskService {
               request.business_deltas,
             );
           }
-          if (request.validation_plan) {
+          // 明确修订验收后，沿用已经核实的原命令重新绑定验收定义，旧通过收据随之失效。
+          const previousPlan = plans?.at(-1);
+          const changedCriteria = request.acceptance_criteria && JSON.stringify(request.acceptance_criteria.map(criterionDefinition))
+            !== JSON.stringify(current.acceptance_criteria.map(criterionDefinition));
+          const rebind = !request.validation_plan && changedCriteria && previousPlan && request.phase !== "closed"
+            && (await currentValidationChecks(this.binding, previousPlan, current.acceptance_criteria)).size === previousPlan.plan.checks.length;
+          const validationInput = request.validation_plan ?? (rebind ? previousPlan?.plan : undefined);
+          if (validationInput) {
             if (!snapshot || request.phase === "closed")
               throw new AppError(
                 "VALIDATION_PLAN_REVIEW_REQUIRED",
@@ -768,10 +776,8 @@ export class TaskService {
               );
             const plan = await recordValidationPlan(
               this.binding,
-              request.validation_plan,
-              (request.acceptance_criteria ?? current.acceptance_criteria).map(
-                (item) => item.id,
-              ),
+              validationInput,
+              request.acceptance_criteria ?? current.acceptance_criteria,
               plans?.at(-1),
             );
             if (plans?.at(-1)?.version !== plan.version)

@@ -11,7 +11,7 @@ import {
 } from "../git/index.js";
 import { reviewSnapshot } from "../git/review-snapshot.js";
 import { ValidationRunSchema } from "./validation-contracts.js";
-import { validationPlanCurrent } from "./validation-plan.js";
+import { currentValidationChecks } from "./validation-plan.js";
 import { saveValidationRun, validationRuns } from "./validation-store.js";
 import { behaviorArguments, BehaviorCapture } from "./behavior-execution.js";
 import { assertEnhancedModelWrites } from "../runtime/business-model-release.js";
@@ -36,7 +36,7 @@ export async function runValidation(
       "先保存真实检查计划，再选择其中的检查执行",
     );
   assertEnhancedModelWrites(!!check.behavior_report || !!task.business_model_policy || !!task.business_plans?.length);
-  if (!(await validationPlanCurrent(binding, plan)))
+  if (!(await currentValidationChecks(binding, plan, task.acceptance_criteria)).has(checkId))
     throw new AppError(
       "VALIDATION_PLAN_STALE",
       "检查脚本或配置已变化，请刷新计划后执行",
@@ -187,7 +187,7 @@ export async function runValidation(
       latest.phase === "active" &&
       latest.validation_plans?.at(-1)?.version === plan.version &&
       (!behavior || latest.business_plans?.at(-1)?.fingerprint === businessPlanFingerprint) &&
-      (await validationPlanCurrent(binding, plan));
+      (await currentValidationChecks(binding, plan, latest.acceptance_criteria)).has(checkId);
   } catch {
     /* 快照不可读取或任务被中止时，不能认定运行结果可用于当前验收。 */
   }

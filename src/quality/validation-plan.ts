@@ -1,55 +1,101 @@
-import { posix } from "node:path";
 import type { WorktreeBinding } from "../git/index.js";
 import { AppError } from "../domain/error.js";
 import { ProjectFiles, hasCode } from "../storage/project-files.js";
 import { digest } from "../knowledge/document.js";
-import { loadConfig } from "../knowledge/config.js";
-import { safeSource } from "../understanding/scan.js";
-import { ValidationPlanRecordSchema, type ValidationPlanInput, type ValidationPlanRecord } from "./validation-contracts.js";
-import { behaviorFiles } from "./behavior-execution.js";
+import {
+  ValidationPlanRecordSchema,
+  type ValidationPlanInput,
+  type ValidationPlanRecord,
+} from "./validation-contracts.js";
 import { assertEnhancedModelWrites } from "../runtime/business-model-release.js";
+import {
+  legacyVersion,
+  proofPath,
+  resolveValidationTargets,
+  storedProofs,
+  type Criterion,
+} from "./validation-target.js";
 
-/** 计划与实际脚本/显式检查配置绑定；参数保持数组，不借 shell 解析用户文本。 */
-export async function recordValidationPlan(binding: WorktreeBinding, input: ValidationPlanInput, acceptanceIds: string[], previous?: ValidationPlanRecord) {
-  assertEnhancedModelWrites(input.checks.some(check => !!check.behavior_report));
-  const ids = new Set(input.checks.map(item => item.id));
-  if (previous?.plan.checks.some(item => !ids.has(item.id))) throw new AppError("VALIDATION_PLAN_REMOVAL", "已有必需检查不能通过删除计划规避；调整命令后须重新运行");
-  if (input.checks.some(item => item.acceptance_ids.some(id => !acceptanceIds.includes(id)))) throw new AppError("VALIDATION_ACCEPTANCE_UNKNOWN", "检查计划只能关联本任务现有验收项");
-  const files = new ProjectFiles(binding.root), { config } = await loadConfig(files);
-  const paths = new Set<string>(), checksForPath = new Map<string, string[]>();
-  for (const check of input.checks) {
-    for (const path of behaviorFiles(check)) { paths.add(path); checksForPath.set(path, [...checksForPath.get(path) ?? [], check.id]); }
-    if (check.cwd !== ".") await files.path(check.cwd);
-    for (const path of check.source_paths) { paths.add(path); checksForPath.set(path, [...checksForPath.get(path) ?? [], check.id]); }
-    // 最近的包声明决定 npm/pnpm/yarn 脚本实际含义，直接 node 检查也保留项目执行声明。
-    let directory = check.cwd;
-    for (;;) {
-      const manifest = directory === "." ? "package.json" : `${directory}/package.json`;
-      try { await safeSource(files, manifest, config); paths.add(manifest); break; }
-      catch (error) { if (!hasCode(error, "ENOENT")) throw error; }
-      if (directory === ".") break;
-      const parent = posix.dirname(directory); directory = parent === "." ? "." : parent;
-    }
+type Criteria = Criterion[];
+
+/** 保留对外计划格式，版本同时绑定实际脚本目标与每项验收定义。 */
+export async function recordValidationPlan(
+  binding: WorktreeBinding,
+  input: ValidationPlanInput,
+  criteria: Criteria,
+  previous?: ValidationPlanRecord,
+) {
+  assertEnhancedModelWrites(input.checks.some((check) => !!check.behavior_report));
+  const ids = new Set(input.checks.map((item) => item.id));
+  if (previous?.plan.checks.some((item) => !ids.has(item.id)))
+    throw new AppError("VALIDATION_PLAN_REMOVAL", "已有必需检查不能通过删除计划规避；调整命令后须重新运行");
+  const acceptanceIds = criteria.map((item) => (typeof item === "string" ? item : item.id));
+  if (input.checks.some((item) => item.acceptance_ids.some((id) => !acceptanceIds.includes(id))))
+    throw new AppError("VALIDATION_ACCEPTANCE_UNKNOWN", "检查计划只能关联本任务现有验收项");
+  const files = new ProjectFiles(binding.root);
+  const { proofs, sources: source_versions } = await resolveValidationTargets(files, input.checks, criteria);
+  if (source_versions.length > 40)
+    throw new AppError("VALIDATION_PLAN_LIMIT", "检查配置超过40个来源，请缩小任务范围");
+  const version = digest(JSON.stringify(["validation-plan-v2", input, source_versions, proofs]));
+  const encoded = JSON.stringify(proofs),
+    path = proofPath(version);
+  try {
+    await files.create(path, encoded);
+  } catch (error) {
+    if (!hasCode(error, "FILE_EXISTS") || (await files.read(path)) !== encoded) throw error;
   }
-  if (paths.size > 40) throw new AppError("VALIDATION_PLAN_LIMIT", "检查配置超过40个来源，请缩小任务范围");
-  const source_versions = [];
-  for (const path of [...paths].sort()) {
-    try { source_versions.push({ path, sha256: digest(await safeSource(files, path, config)) }); }
-    catch (error) {
-      if (hasCode(error, "ENOENT")) throw new AppError("VALIDATION_SOURCE_MISSING",
-        `检查 ${checksForPath.get(path)?.join("、") ?? "package"} 的配置来源不存在：${path}；请读取项目实际脚本与配置后修订计划。`);
-      throw error;
-    }
-  }
-  const version = digest(JSON.stringify(["validation-plan-v1", input, source_versions]));
-  return ValidationPlanRecordSchema.parse({ plan: input, source_versions, version, recorded_at: new Date().toISOString() });
+  return ValidationPlanRecordSchema.parse({
+    plan: input,
+    source_versions,
+    version,
+    recorded_at: new Date().toISOString(),
+  });
 }
 
-export async function validationPlanCurrent(binding: WorktreeBinding, plan: ValidationPlanRecord): Promise<boolean> {
-  const files = new ProjectFiles(binding.root), { config } = await loadConfig(files);
-  for (const source of plan.source_versions) {
-    try { if (digest(await safeSource(files, source.path, config)) !== source.sha256) return false; }
-    catch { return false; }
+/** 旧版只有整份来源清单；仅在完整重解析后仍完全一致时接受旧计划。 */
+export async function currentValidationChecks(
+  binding: WorktreeBinding,
+  plan: ValidationPlanRecord,
+  criteria: Criteria,
+) {
+  const files = new ProjectFiles(binding.root),
+    saved = await storedProofs(files, plan);
+  const current = new Set<string>();
+  if (!saved) {
+    if (legacyVersion(plan) !== plan.version) return current;
+    try {
+      const { sources } = await resolveValidationTargets(files, plan.plan.checks, criteria);
+      if (JSON.stringify(sources) === JSON.stringify(plan.source_versions))
+        for (const check of plan.plan.checks) current.add(check.id);
+    } catch {
+      /* 遗失旧计划的必要来源时保持过期。 */
+    }
+    return current;
   }
-  return true;
+  const { proofs } = await resolveValidationTargets(files, plan.plan.checks, criteria, true);
+  for (const check of plan.plan.checks)
+    if (saved[check.id] && saved[check.id] === proofs[check.id]) current.add(check.id);
+  return current;
+}
+
+/** 兼容只检查执行配置的原调用方。交付验收还需 currentValidationChecks 核对准则定义。 */
+export async function validationPlanCurrent(
+  binding: WorktreeBinding,
+  plan: ValidationPlanRecord,
+): Promise<boolean> {
+  const files = new ProjectFiles(binding.root);
+  try {
+    const saved = await storedProofs(files, plan),
+      current = await resolveValidationTargets(files, plan.plan.checks, []);
+    if (saved)
+      return plan.plan.checks.every(
+        (check) => saved["@target/" + check.id] === current.proofs["@target/" + check.id],
+      );
+    return (
+      legacyVersion(plan) === plan.version &&
+      JSON.stringify(current.sources) === JSON.stringify(plan.source_versions)
+    );
+  } catch {
+    return false;
+  }
 }
