@@ -51,3 +51,27 @@ test("压缩运行时被篡改时拒绝启动", async t => {
     /运行包校验失败/,
   );
 });
+
+test("缓存入口截断或同大小改写后并发 doctor 能恢复真实输出", async t => {
+  const home = await mkdtemp(join(tmpdir(), "pda-repair-cache-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { ...process.env, CODEX_HOME: home };
+  const run = () => execute(process.execPath, [entry, "doctor"], { cwd: home, env, timeout: 20_000 });
+  await run();
+  const marker = (await markerPaths(join(home, "cache")))[0]!;
+  const path = join(marker, "..", "cli.mjs");
+  const original = await readFile(path);
+  // 遗失、截断及同大小改写都走实际 CLI；占用入口时给出可见失败并保留其他运行资产。
+  await rm(path);
+  await run();
+  await rm(path); await mkdir(path);
+  await assert.rejects(run());
+  assert.ok((await readFile(join(marker,"..","hooks.mjs"))).length > 0);
+  await rm(path,{recursive:true}); await run();
+  for (const corrupted of [Buffer.alloc(0), Buffer.alloc(original.length, 32)]) {
+    await writeFile(path, corrupted);
+    const results = await Promise.all([run(), run()]);
+    assert.ok(results.every(result => JSON.parse(result.stdout).version === VERSION));
+    assert.deepEqual(await readFile(path), original);
+  }
+});

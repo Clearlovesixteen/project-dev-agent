@@ -110,7 +110,13 @@ try {
     const archive = await readFile(runtimeArchive);
     const loaderPath = join(source, "runtime/loader.mjs");
     const loader = await readFile(loaderPath, "utf8");
+    // 合成旧包时 CLI 字节已改变，按真实构建规则重新计算每个缓存资产的大小和摘要。
+    const proofs = Object.fromEntries(await Promise.all(["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs"].map(async name => {
+      const bytes = await readFile(join(runtimeDirectory,name));
+      return [name,{size:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")}];
+    })));
     await writeFile(loaderPath, loader
+      .replace(/const FILE_PROOFS = .*?;\n/, () => "const FILE_PROOFS = " + JSON.stringify(proofs) + ";\n")
       .replace(/const VERSION = "[^"]+";/, `const VERSION = ${JSON.stringify(prior)};`)
       .replace(/const ARCHIVE_SHA256 = "[^"]+";/, `const ARCHIVE_SHA256 = ${JSON.stringify(createHash("sha256").update(archive).digest("hex"))};`));
   }

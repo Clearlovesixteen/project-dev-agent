@@ -1,7 +1,7 @@
 // 运行时启动器只负责解压并校验版本化资产，业务逻辑位于用户缓存目录。
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, lstat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const VERSION = __VERSION__;
 const ARCHIVE_SHA256 = __ARCHIVE_SHA256__;
 const RUNTIME_FILES = __RUNTIME_FILES__;
+const FILE_PROOFS = __FILE_PROOFS__;
 
 function readField(buffer, start, length) {
   return buffer.subarray(start, start + length).toString("utf8").replace(/\0.*$/, "");
@@ -44,41 +45,58 @@ export async function ensureRuntime(importMetaUrl) {
 
   const codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
   const cacheRoot = join(codexHome, "cache", "project-dev-agent", "runtime", VERSION, ARCHIVE_SHA256);
-  const marker = join(cacheRoot, ".complete");
-  const hasCompleteRuntime = async () => {
-    try {
-      if ((await readFile(marker, "utf8")).trim() !== ARCHIVE_SHA256) return false;
-      for (const name of RUNTIME_FILES) await stat(join(cacheRoot, name));
-      return true;
-    } catch { return false; }
+  const marker = join(cacheRoot, ".complete"), stampsPath = join(cacheRoot, ".verified.json");
+  const sha = data => createHash("sha256").update(data).digest("hex");
+  // 每次仅比较文件身份、大小和纳秒级时间。旧缓存或元数据变化时重新核验实际内容。
+  const stamp = async path => {
+    const info = await lstat(path, { bigint: true });
+    if (!info.isFile()) return null;
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join("/");
   };
-  if (await hasCompleteRuntime()) return { pluginRoot, runtimeRoot: cacheRoot };
-
-  await mkdir(dirname(cacheRoot), { recursive: true });
-  const temporary = join(dirname(cacheRoot), `.tmp-${process.pid}-${Date.now()}`);
-  await rm(temporary, { recursive: true, force: true });
-  await mkdir(temporary, { recursive: true });
-  try {
-    for (const [name, data] of parseTar(gunzipSync(archive))) {
-      await writeFile(join(temporary, name), data, { mode: 0o644 });
+  const inspect = async () => {
+    let saved = {};
+    try { saved = JSON.parse(await readFile(stampsPath, "utf8")) ?? {}; } catch { /* 旧缓存需逐文件核验。 */ }
+    const stamps = {}, invalid = [];
+    for (const name of RUNTIME_FILES) {
+      const path = join(cacheRoot, name), proof = FILE_PROOFS[name];
+      try {
+        const current = await stamp(path);
+        if (current && (saved[name] === current || (BigInt(proof.size) === (await lstat(path, { bigint: true })).size
+          && sha(await readFile(path)) === proof.sha256 && current === await stamp(path)))) { stamps[name] = current; continue; }
+      } catch (error) { if (error.code !== "ENOENT") throw error; }
+      invalid.push(name);
     }
-    await writeFile(join(temporary, ".complete"), `${ARCHIVE_SHA256}\n`);
-    try {
-      await rename(temporary, cacheRoot);
-    } catch (error) {
-      if (!["EEXIST", "ENOTEMPTY"].includes(error?.code)) throw error;
-      // 并发进程可能已经原子发布了同一个版本。macOS 对已存在的非空目录返回 ENOTEMPTY。
-      if (!(await hasCompleteRuntime())) {
-        await rm(cacheRoot, { recursive: true, force: true });
-        try { await rename(temporary, cacheRoot); } catch (retryError) {
-          if (!["EEXIST", "ENOTEMPTY"].includes(retryError?.code)) throw retryError;
-        }
+    return { invalid, stamps, changed: JSON.stringify(saved) !== JSON.stringify(stamps) };
+  };
+  // 同一摘要的并发修复只会写入相同字节；原子替换单个受损文件，长驻会话的目录始终存在。
+  await mkdir(cacheRoot, { recursive: true });
+  const replaceFile = async (target, data) => {
+    const tmp = join(cacheRoot, ".repair-" + randomUUID());
+    try { await writeFile(tmp, data, { flag: "wx", mode: 0o600 }); await rename(tmp, target); }
+    finally { await rm(tmp, { force: true }); }
+  };
+  let result = await inspect();
+  if (result.invalid.length) {
+    const files = parseTar(gunzipSync(archive));
+    for (const name of result.invalid) {
+      const data = files.get(name), proof = FILE_PROOFS[name];
+      if (data.length !== proof.size || sha(data) !== proof.sha256) throw new Error("运行文件校验失败：" + name);
+      try { await replaceFile(join(cacheRoot, name), data); }
+      catch (error) {
+        // Windows 占用或并发写入只在另一个进程已完成相同修复时视作成功。
+        if ((await inspect()).invalid.includes(name)) throw error;
       }
     }
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
+    // 另一个修复进程可能在读取校验期间恰好完成 rename。再次稳定读取即可确认同一份字节。
+    for (let attempt = 0; attempt < 4; attempt++) {
+      result = await inspect();
+      if (!result.invalid.length) break;
+    }
+    if (result.invalid.length) throw new Error("运行时缓存修复不完整：" + result.invalid.join(", "));
   }
-  if (!(await hasCompleteRuntime())) throw new Error("运行时缓存发布不完整");
+  if (result.changed) await replaceFile(stampsPath, JSON.stringify(result.stamps));
+  if ((await readFile(marker, "utf8").catch(() => "")).trim() !== ARCHIVE_SHA256)
+    await replaceFile(marker, ARCHIVE_SHA256 + "\n");
   return { pluginRoot, runtimeRoot: cacheRoot };
 }
 

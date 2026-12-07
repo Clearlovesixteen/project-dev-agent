@@ -88,7 +88,9 @@ const loaderTemplate = await readFile(join(root, "scripts/plugin-runtime-loader.
 const loaderSource = loaderTemplate
   .replace("__VERSION__", JSON.stringify(pkg.version))
   .replace("__ARCHIVE_SHA256__", JSON.stringify(runtimeHash))
-  .replace("__RUNTIME_FILES__", JSON.stringify(runtimeNames));
+  .replace("__RUNTIME_FILES__", JSON.stringify(runtimeNames))
+  .replace("__FILE_PROOFS__", JSON.stringify(Object.fromEntries(runtimeBuffers.map(({name, data}) =>
+    [name, { size: data.length, sha256: createHash("sha256").update(data).digest("hex") }]))));
 await writeFile(join(target, "runtime/loader.mjs"), loaderSource);
 await writeFile(join(target, "runtime/cli.mjs"), `// 保持 Codex MCP 的原始入口，实际运行时从用户缓存加载。\nimport { ensureRuntime, runtimeImport } from "./loader.mjs";\nconst { pluginRoot, runtimeRoot } = await ensureRuntime(import.meta.url);\nprocess.env.PROJECT_DEV_PLUGIN_ROOT = pluginRoot;\nawait import(runtimeImport(runtimeRoot, "cli.mjs"));\n`);
 await writeFile(join(target, "runtime/hooks.mjs"), `// 保持 Codex Hook 的原始入口，实际运行时从用户缓存加载。\nimport { ensureRuntime, runtimeImport } from "./loader.mjs";\nconst { pluginRoot, runtimeRoot } = await ensureRuntime(import.meta.url);\nprocess.env.PROJECT_DEV_PLUGIN_ROOT = pluginRoot;\nawait import(runtimeImport(runtimeRoot, "hooks.mjs"));\n`);
