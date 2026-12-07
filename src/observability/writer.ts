@@ -23,15 +23,11 @@ type Identity = z.infer<typeof IdentitySchema>;
 export const EVENT_DIRECTORY = `${ROOT}/events`;
 const MAX_DAY_BYTES = 1_048_576;
 const RETENTION_MS = 30 * 86_400_000;
-const appendQueues = new Map<string, Promise<void>>();
+// 同一个 Codex 目录按调用顺序追加。查询可等待已经提交的批次，其他目录独立运行。
+const pendingAppends = new Map<string, Promise<boolean>>();
 
-/** 同一进程内先排队，跨 hook 进程再用文件锁串行化按日大小检查和追加。 */
-async function withAppendLock<T>(key: string, files: ProjectFiles, lockPath: string, action: () => Promise<T>): Promise<T> {
-  const previous = appendQueues.get(key) ?? Promise.resolve();
-  let releaseQueue!: () => void;
-  const queued = new Promise<void>(resolve => { releaseQueue = resolve; });
-  appendQueues.set(key, queued);
-  await previous;
+/** 跨钩子与 MCP 进程用文件锁串行化按日大小检查和追加。 */
+async function withAppendLock<T>(files: ProjectFiles, lockPath: string, action: () => Promise<T>): Promise<T> {
   let releaseFile: (() => Promise<void>) | undefined;
   try {
     for (let attempt = 0; ; attempt++) {
@@ -46,8 +42,6 @@ async function withAppendLock<T>(key: string, files: ProjectFiles, lockPath: str
     return await action();
   } finally {
     await releaseFile?.().catch(() => {});
-    releaseQueue();
-    if (appendQueues.get(key) === queued) appendQueues.delete(key);
   }
 }
 
@@ -125,8 +119,16 @@ export class DiagnosticWriter {
     return Buffer.byteLength(line) <= 4096 ? { event, line } : undefined;
   }
   async recordMany(entries: readonly DiagnosticRecord[]): Promise<boolean> {
+    if (this.suppressed || !entries.length) return false;
+    const prior = pendingAppends.get(this.home), append = () => this.appendBatch(entries);
+    const pending = prior ? prior.then(append, append) : append();
+    pendingAppends.set(this.home, pending);
+    try { return await pending; }
+    finally { if (pendingAppends.get(this.home) === pending) pendingAppends.delete(this.home); }
+  }
+
+  private async appendBatch(entries: readonly DiagnosticRecord[]): Promise<boolean> {
     try {
-      if (this.suppressed || !entries.length) return false;
       const config = this.configuration ?? await new RuntimeSettings(this.home).current();
       if (!config.diagnostics.local) return false;
       const files = await this.files(), identity = await this.identity(files);
@@ -145,8 +147,7 @@ export class DiagnosticWriter {
       let written = false;
       for (const [date, lines] of grouped) {
         const eventPath = `${EVENT_DIRECTORY}/${date}.jsonl`, path = await files.path(eventPath, true);
-        const key = `${this.home}:${eventPath}`;
-        const accepted = await withAppendLock(key, files, `${eventPath}.lock`, async () => {
+        const accepted = await withAppendLock(files, `${eventPath}.lock`, async () => {
           const handle = await open(path, constants.O_APPEND | constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
           try {
             const stat = await handle.stat();
@@ -174,8 +175,15 @@ export class DiagnosticWriter {
 
   /** 只读有限明细；损坏尾行和保留期缺口单独报告，绝不把空数据当成没有问题。 */
   async read(from?: string, to?: string) {
-    const files = await runtimeFiles(this.home), events: TelemetryEvent[] = [];
+    const pending = pendingAppends.get(this.home), events: TelemetryEvent[] = [];
     let invalid = 0, truncated = false;
+    if (pending) {
+      // 只等待查询开始时本进程已提交的写入。慢盘超出一秒，在报告中明确结果尚不完整。
+      let settled = false;
+      await bestEffort(async () => { await pending; settled = true; }, 1000);
+      truncated = !settled;
+    }
+    const files = await runtimeFiles(this.home);
     let directory;
     try { directory = await opendir(await files.path(EVENT_DIRECTORY)); }
     catch (error) { if (hasCode(error, "ENOENT")) return { events, invalid, truncated }; throw error; }
@@ -223,29 +231,30 @@ export async function observeTool<T>(writer: DiagnosticWriter, tool: NonNullable
     const result = await action();
     // 诊断提取与写入一起降级，不能让遥测异常把业务成功改成失败。
     await bestEffort(async () => {
-    const envelope = (result && typeof result === "object" ? result : {}) as { structuredContent?: { outcome?: string; code?: string; data?: Record<string, unknown> }; outcome?: string; code?: string; data?: Record<string, unknown> };
-    const value = envelope.structuredContent ?? envelope;
-    const task = tool.startsWith("task_") && typeof value.data?.id === "string" ? value.data.id
-      : typeof value.data?.task_id === "string" ? value.data.task_id : metadata.task_id;
-    const context = toolDiagnosticContext(tool, metadata.context, value, interaction);
-    await writer.record("tool.finished", { ...(project ? { project } : {}), ...(interaction ? { session: interaction.session_id } : {}), trace, call, ...(interaction?.operation_id ? { operation: interaction.operation_id } : {}), context, duration: performance.now() - started,
-      ...(task ? { task } : {}),
-      outcome: diagnosticOutcome(value.outcome),
-      reason: value.code && /^[A-Z][A-Z0-9_]{0,79}$/.test(value.code) ? value.code : "OK", attributes: { tool, transport, ...projectionMetrics(tool, value.data ?? {}) } });
-    const eventName = tool === "task_open" ? value.code === "TASK_OPENED" ? "workflow.bound" : undefined : tool === "task_update" ? "task.transitioned"
-      : tool === "task_check" && value.data?.mode !== "resume" ? "quality.checked" : tool === "project_model_record" || tool === "project_model_apply" ? "model.changed"
-      : tool === "project_feedback_record" || tool === "feedback_record" ? "feedback.recorded" : tool === "project_context" ? "context.lookup" : undefined;
-    if (eventName && value.outcome !== "error") {
-      const spec = value.data?.spec_input as { kind?: TelemetryAttributes["input_kind"] } | undefined;
-      await writer.record(eventName, { ...(project ? { project } : {}), ...(interaction ? { session: interaction.session_id } : {}), trace, call, context,
-        ...(task ? { task } : {}),
-        reason: value.code && /^[A-Z][A-Z0-9_]{0,79}$/.test(value.code) ? value.code : "OK",
-        outcome: diagnosticOutcome(value.outcome), attributes: { tool, transport,
+      const envelope = (result && typeof result === "object" ? result : {}) as { structuredContent?: { outcome?: string; code?: string; data?: Record<string, unknown> }; outcome?: string; code?: string; data?: Record<string, unknown> };
+      const value = envelope.structuredContent ?? envelope;
+      const task = tool.startsWith("task_") && typeof value.data?.id === "string" ? value.data.id
+        : typeof value.data?.task_id === "string" ? value.data.task_id : metadata.task_id;
+      const context = toolDiagnosticContext(tool, metadata.context, value, interaction);
+      const common = { ...(project ? { project } : {}), ...(interaction ? { session: interaction.session_id } : {}),
+        ...(task ? { task } : {}), trace, call, context, outcome: diagnosticOutcome(value.outcome),
+        reason: value.code && /^[A-Z][A-Z0-9_]{0,79}$/.test(value.code) ? value.code : "OK" };
+      // 主调用和派生事件一次提交，减少重复锁定，也让查询能等待整个调用的记录。
+      const records: DiagnosticRecord[] = [{ name: "tool.finished", input: { ...common,
+        ...(interaction?.operation_id ? { operation: interaction.operation_id } : {}), duration: performance.now() - started,
+        attributes: { tool, transport, ...projectionMetrics(tool, value.data ?? {}) } } }];
+      const eventName = tool === "task_open" ? value.code === "TASK_OPENED" ? "workflow.bound" : undefined : tool === "task_update" ? "task.transitioned"
+        : tool === "task_check" && value.data?.mode !== "resume" ? "quality.checked" : tool === "project_model_record" || tool === "project_model_apply" ? "model.changed"
+        : tool === "project_feedback_record" || tool === "feedback_record" ? "feedback.recorded" : tool === "project_context" ? "context.lookup" : undefined;
+      if (eventName && value.outcome !== "error") {
+        const spec = value.data?.spec_input as { kind?: TelemetryAttributes["input_kind"] } | undefined;
+        records.push({ name: eventName, input: { ...common, attributes: { tool, transport,
           ...(spec?.kind || metadata.input_kind ? { input_kind: spec?.kind ?? metadata.input_kind } : tool === "task_open" ? { input_kind: "request" as const } : {}),
           ...(["active", "suspended", "closed", "aborted"].includes(String(value.data?.phase)) ? { phase: value.data!.phase as NonNullable<TelemetryAttributes["phase"]> } : {}),
           ...(Array.isArray(value.data?.files) ? { selected_count: value.data.files.length } : {}),
-          ...(typeof value.data?.context_id === "string" ? { context_id: value.data.context_id } : {}), coverage: "partial" } });
-    }
+          ...(typeof value.data?.context_id === "string" ? { context_id: value.data.context_id } : {}), coverage: "partial" } } });
+      }
+      await writer.recordMany(records);
     });
     return result;
   } catch (error) {

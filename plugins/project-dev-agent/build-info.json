@@ -223,12 +223,12 @@
     {
       "path": "runtime/loader.mjs",
       "bytes": 5876,
-      "sha256": "dd08de9f061aa07226b18d709f55e53369a4380d354bd23e757981debaefcfdc"
+      "sha256": "dbd34ff1f4cbfa1631442d90f7abc4e63482cfcbaf15a0d78021d2c500773922"
     },
     {
       "path": "runtime/runtime-bundle.tgz",
-      "bytes": 938827,
-      "sha256": "f1fef2be8d697f5121e3ed7567af86f2629af3af4fa65f674736c1327a80f136"
+      "bytes": 938912,
+      "sha256": "c9851aa3ddfefacbd13ab6459491f444f3a4472e79df7349de1c456ba57e099b"
     },
     {
       "path": "skills/project-dev/agents/openai.yaml",

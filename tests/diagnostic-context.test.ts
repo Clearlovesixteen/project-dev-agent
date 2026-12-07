@@ -55,6 +55,30 @@ test("失败工具上下文区分恢复入口与普通任务，缺失状态不�
   assert.ok(events.every(event => event.context?.task_state === undefined));
 });
 
+test("慢盘时工具按时返回；同目录查询标出未完成，恢复后读到完整的一组事件", async t => {
+  const { home, writer } = await setup(t), other = await setup(t);
+  const current = RuntimeSettings.prototype.current;
+  let release!: () => void;
+  const disk = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(RuntimeSettings.prototype, "current", async function (this: RuntimeSettings) {
+    if (this.home === home) await disk;
+    return current.call(this);
+  });
+  try {
+    // 磁盘只在测试显式放行后恢复；业务返回和显式查询各有自己的等待上限。
+    const result = await observeTool(writer, "task_open", undefined, async () => ({ outcome: "ok", code: "TASK_OPENED" }));
+    assert.equal(result.code, "TASK_OPENED");
+    assert.equal((await other.writer.read()).truncated, false);
+    const incomplete = await new DiagnosticWriter(home).read();
+    assert.equal(incomplete.truncated, true);
+    assert.deepEqual(incomplete.events, []);
+  } finally { release(); }
+  const complete = await new DiagnosticWriter(home).read();
+  assert.equal(complete.truncated, false);
+  assert.deepEqual(complete.events.map(event => event.event_name), ["tool.finished", "workflow.bound"]);
+  assert.equal(complete.events[0]!.call_id, complete.events[1]!.call_id);
+});
+
 test("范围失败不记成已接入，身份未知不冒充当前owner；无效上下文不能改变业务返回", async t => {
   const { writer } = await setup(t);
   const ctx = toolDiagnosticContext("project_prepare", undefined, { outcome: "error", code: "PROJECT_NOT_ENROLLED" });
@@ -84,7 +108,8 @@ test("上下文提取或写入故障不改变业务返回或原始异常", async
   const opaqueResult = Object.defineProperty({}, "structuredContent", { get() { throw new Error("diagnostic extraction unavailable"); } });
   assert.equal(await observeTool(writer, "task_check", undefined, async () => opaqueResult), opaqueResult);
   const brokenWriter = Object.create(writer) as DiagnosticWriter;
-  brokenWriter.record = async () => { throw new Error("diagnostic disk unavailable"); };
+  const unavailable = async () => { throw new Error("diagnostic disk unavailable"); };
+  brokenWriter.record = brokenWriter.recordMany = unavailable;
   const result = { outcome: "ok", code: "TASK_OPENED" };
   assert.equal(await observeTool(brokenWriter, "task_open", undefined, async () => result), result);
   const failure = Object.assign(new Error("original business failure"), { code: "UNMERGED_CHANGES" });

@@ -67,7 +67,8 @@ test("真实 STDIO 保留原 16 工具，新增输入、运行设置和回执贯
 });
 
 test("诊断实现挂起也有预算，不延迟正常业务完成或改变原始错误", async () => {
-  const writer = { record: () => new Promise<boolean>(() => {}) } as unknown as DiagnosticWriter;
+  const stalled = () => new Promise<boolean>(() => {});
+  const writer = { record: stalled, recordMany: stalled } as unknown as DiagnosticWriter;
   const started = performance.now();
   assert.equal(await observeTool(writer, "project_context", undefined, async () => 42), 42);
   assert.ok(performance.now() - started < 600);
