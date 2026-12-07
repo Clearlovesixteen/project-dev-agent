@@ -1,5 +1,5 @@
 {
-  "version": "0.16.3",
+  "version": "0.16.4",
   "node": ">=18.19.0",
   "business_model_mode": "writer",
   "dependencies": [
@@ -123,7 +123,7 @@
     {
       "path": ".codex-plugin/plugin.json",
       "bytes": 941,
-      "sha256": "98ba1baba6fac8801db2d369255ad5f58a084aa09a137118d6495fe1ad3c4285"
+      "sha256": "5d56f70ef1506e54bd41624c1939cbbf4985f2c139bc38517e5257be47112d4a"
     },
     {
       "path": "fixtures/sample-project-template/.gitignore",
@@ -203,12 +203,12 @@
     {
       "path": "package.json",
       "bytes": 332,
-      "sha256": "fe74fbe992c1c48bed1c2955af3bcb49bc8ea631194f0fd783ae6e358373c216"
+      "sha256": "4c810c396c25bfab607214a3d5d79f6a8a0deb88f580dc912358ed826923e503"
     },
     {
       "path": "README.md",
-      "bytes": 2256,
-      "sha256": "a544b3bfef11c73938212e54f514cdf205fa9170a1bd372bb4ba6f99715c3820"
+      "bytes": 2394,
+      "sha256": "70b16c82542dbdac6861ae963544f59098a5128eedc7a48b4811831a7cbcc0d3"
     },
     {
       "path": "runtime/cli.mjs",
@@ -223,12 +223,12 @@
     {
       "path": "runtime/loader.mjs",
       "bytes": 5876,
-      "sha256": "e536ca8213cd0e8c0537b1d458e5e1822fe1cc36bf2ec42771bc115cd44fec6e"
+      "sha256": "8794d9e9768736ba322174c371f21d20e262d9deed81f9f1b3744acdb70edc1d"
     },
     {
       "path": "runtime/runtime-bundle.tgz",
       "bytes": 938806,
-      "sha256": "6eb41e1dcafdc5cc1f9b847e9fbe705ea5c5f72cc876f2c342de6aa1da68937e"
+      "sha256": "7b65c6ccf266cf3aba4893154b3bc277013ce38bddbca0dcff51b4fc2d0ab56a"
     },
     {
       "path": "skills/project-dev/agents/openai.yaml",
