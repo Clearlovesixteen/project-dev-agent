@@ -11,6 +11,10 @@ const actions = {
   deltaDraft: ["repair_business_delta", "task_update", "先读取当前任务的草案、需求来源和关联验收，用 task_update 单独保存 business_deltas，不要同时关闭任务。场景不足时补齐并关联验收；来源过期时用 supersedes_id 追加有当前依据的修订草案。草案保存并验收后再执行 project_model_apply。"],
   modelBinding: ["refresh_model_bindings", "project_context", "在当前工作树重新读取受影响符号和代码原文，确认唯一声明后再提交业务模型或草案回写。"],
   validationSource: ["repair_validation_plan", "task_update", "读取项目实际脚本和配置，修正 validation_plan 的 source_paths、cwd 或命令后重新保存计划。"],
+  namedCheck: ["repair_behavior_check", "task_update", "按 check_id 检查 behavior_report。需要命名场景的检查使用 node --test 加明确的 JS 测试文件。现有包脚本可同时作为普通检查，命名场景须保留有效的测试映射。"],
+  inputScenario: ["bind_input_scenario", "task_update", "按 input_id 核对业务要求，在 business_plan.scenarios 中用该条目的验收 ID 关联真实测试名称与检查 ID。"],
+  sharedScope: ["repair_shared_scope", "task_update", "核对模型绑定的具体符号及 protected_paths。移除重复的整文件辅助授权，保留关联核对，并核对 expanded_paths 中已经发生的修改。"],
+  priorScope: ["review_existing_changes", null, "逐项核对 expanded_paths 与上次保存的计划。已有改动保留在原范围内；如确需扩大范围，请开发者确认后续独立变更的边界。"],
   validationLimit: ["review_validation_plan_limit", null, "先核对本次限制原因：检查来源超过 40 条时缩小任务范围；任务计划修订已达 10 版时不能再追加计划。保留已有检查、修订与验证记录，由开发者决定拆分或后续处理；不要删除历史或重复提交相同计划。"],
   validationRun: ["rerun_validation", "terminal", "不要复用旧 run_id。按当前任务保存的 validation_plan 重新执行检查，并用同一工作树和结束快照提交结果。"],
   basis: ["record_implementation_basis", "task_update", "读取项目约束和同类实现，记录本次实施依据并关联真实验收项；如已有验收已完成，先按 next_actions 重开后再提交。"],
@@ -29,7 +33,8 @@ const byCode: Record<string, keyof typeof actions> = {
   REQUIREMENT_SOURCE_INVALID: "sources", REQUIREMENT_SOURCE_UNAVAILABLE: "sources", REQUIREMENT_SOURCE_RESERVED: "sources",
   VALIDATION_RUN_REQUIRED: "run", VALIDATION_RUN_INVALID: "validationRun", VALIDATION_PLAN_REQUIRED: "plan",
   VALIDATION_SOURCE_MISSING: "validationSource", VALIDATION_PLAN_LIMIT: "validationLimit",
-  BUSINESS_TEST_ADAPTER_COMMAND: "validationSource",
+  BUSINESS_TEST_ADAPTER_COMMAND: "namedCheck", BUSINESS_INPUT_SCENARIO: "inputScenario",
+  BUSINESS_PLAN_SHARED_SCOPE: "sharedScope", BUSINESS_PLAN_RETROACTIVE_SCOPE: "priorScope",
   BUSINESS_PLAN_REQUIRED: "businessPlan", BUSINESS_PLAN_INCOMPLETE: "businessPlan",
   BUSINESS_PLAN_INPUT_PENDING: "businessPlan", BUSINESS_SCENARIO_REQUIRED: "businessPlan",
   BUSINESS_BOUNDARY_VIOLATION: "businessPlan", BUSINESS_PLAN_LATE: "businessPlanLate",
@@ -58,7 +63,7 @@ export function domainGuidance(name: string, code: string, message: string, fact
   if (code === "IMPLEMENTATION_BASIS_REVIEW_REQUIRED" && facts.acceptance_ids) key = "reopen";
   if (code === "UNMERGED_CHANGES") key = name === "task_open" ? "mergeOpen" : "mergeUpdate";
   const [action, tool, instruction] = key ? actions[key] : ["review_error", null, message];
-  const retryTool = key === "references" || key === "sources" ? name : tool;
+  const retryTool = key === "references" || key === "sources" || key === "namedCheck" ? name : tool;
   const issueValues = facts.issues;
   const issues = Array.isArray(issueValues)
     ? issueValues.filter((item): item is string => typeof item === "string").slice(0, 20)

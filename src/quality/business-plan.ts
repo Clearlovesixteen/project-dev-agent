@@ -7,13 +7,13 @@ import { digest } from "../knowledge/document.js";
 import { ProjectFiles } from "../storage/project-files.js";
 import { excluded, safeSource, sourceBoundary } from "../understanding/scan.js";
 import { loadWorktreeModels } from "../project-knowledge/worktree-models.js";
-import { BusinessPlanInput, BusinessPlanRecord, type BusinessPlan } from "./business-plan-contracts.js";
+import { BusinessPlanInput, BusinessPlanRecord, needsScenario, type BusinessPlan } from "./business-plan-contracts.js";
 import { activeBusinessDeltas, bindingKey, captureTargets, locationKey, planRule, relatedPaths, ruleKey } from "./business-plan-targets.js";
 import { latestSources, requirementSourceText, sourceCheck } from "./requirement-review.js";
 import { businessDeltaScenarios } from "./business-deltas.js";
 
 /** 权限由开始编码前保存的计划导出，不从完成清单或事后差异反推。 */
-export function modificationScope(record: BusinessPlanRecord) {
+export function modificationScope(record: Pick<BusinessPlanRecord, "input" | "targets">) {
   const paths = new Map<string, Set<string> | null>();
   for (const support of record.input.supporting_changes) paths.set(support.path, null);
   for (const target of record.targets) for (const { input } of target.bindings) {
@@ -43,8 +43,8 @@ async function inputVersions(binding: WorktreeBinding, task: Task, plan: Busines
     if (!(await text).includes(item.quote)) throw new AppError("BUSINESS_INPUT_QUOTE", `需求条目原文不匹配：${item.id}`);
     if (item.acceptance_ids.some(id => !task.acceptance_criteria.some(check => check.id === id && sourceCheck(check).source_ids.includes(item.source_id))))
       throw new AppError("BUSINESS_INPUT_ACCEPTANCE", `验收项须引用相同需求来源：${item.id}`);
-    if ((item.kind === "behavior" || item.kind === "constraint") && !plan.scenarios.some(scenario => item.acceptance_ids.includes(scenario.acceptance_id)))
-      throw new AppError("BUSINESS_INPUT_SCENARIO", `业务要求或约束需要对应行为测试：${item.id}`);
+    if (needsScenario(item, plan.scenarios))
+      throw new AppError("BUSINESS_INPUT_SCENARIO", `业务要求或约束需要对应行为测试：${item.id}`, { input_id: item.id, candidate_acceptance_ids: item.acceptance_ids });
     versions.push({ id: item.id, fingerprint: source.fingerprint });
   }
   if (task.spec_input?.source_ids.some(id => !plan.input_items.some(item => item.source_id === id)))
@@ -90,8 +90,17 @@ export async function recordBusinessPlan(binding: WorktreeBinding, task: Task, v
   for (const model of all) if (model.schema_version === 3) for (const rule of model.rules) {
     for (const binding of rule.bindings ?? []) protectedPaths.add(binding.path);
   }
-  if (plan.supporting_changes.some(item => protectedPaths.has(item.path)))
-    throw new AppError("BUSINESS_PLAN_SHARED_SCOPE", "已建模和待核对的路径不能通过辅助修改取得整文件权限");
+  // 两组限制彼此独立，反馈列出本次提交命中的所有路径；扩大范围仍由原开工快照核验。
+  const nextScope = modificationScope({ input: plan, targets }), priorScope = previous && modificationScope(previous);
+  const changedPaths = new Set(snapshot.paths);
+  const expanded = [...nextScope].filter(([path, selectors]) => {
+    const old = priorScope?.get(path);
+    return changedPaths.has(path) && old !== null && (selectors === null || !old || [...selectors].some(symbol => !old.has(symbol)));
+  }).map(([path]) => path);
+  const protectedSupport = plan.supporting_changes.map(item => item.path).filter(path => protectedPaths.has(path));
+  if (protectedSupport.length)
+    throw new AppError("BUSINESS_PLAN_SHARED_SCOPE", "辅助修改与模型绑定或关联核对范围重叠，请按 protected_paths 逐项核对原绑定。",
+      { protected_paths: protectedSupport, expanded_paths: expanded });
   const locations = new Map<string, string>();
   for (const [key, item] of decisions) {
     const location = locationKey(byBinding.get(key)!);
@@ -140,20 +149,17 @@ export async function recordBusinessPlan(binding: WorktreeBinding, task: Task, v
   const inputs = { input: plan, targets, base_snapshot_ids, source_versions, related_versions, recorded_snapshot: snapshot.hash };
   const record = BusinessPlanRecord.parse({ ...inputs, fingerprint: "0".repeat(64), recorded_at: new Date().toISOString() });
   record.fingerprint = planFingerprint(record);
-  const nextScope = modificationScope(record), priorScope = previous ? modificationScope(previous) : new Map<string, Set<string> | null>();
   for (const path of new Set([...nextScope.keys(), ...plan.related_checks.map(item => item.path), ...plan.scenarios.map(item => item.test_file)])) {
     if (excluded(path, config)) throw new AppError("BUSINESS_PLAN_SCOPE", `路径已排除：${path}`);
     await files.path(path, true);
     await sourceBoundary(files, path, config);
   }
-  for (const [path, selectors] of nextScope) {
+  for (const path of nextScope.keys()) {
     if (task.scope_paths?.length && !task.scope_paths.some(scope => path === scope || path.startsWith(`${scope}/`)))
       throw new AppError("BUSINESS_PLAN_SCOPE", `修改位置超出任务范围：${path}`);
-    if (!snapshot.paths.includes(path)) continue;
-    const old = priorScope.get(path);
-    if (old !== null && (selectors === null || !old || [...selectors].some(symbol => !old.has(symbol))))
-      throw new AppError("BUSINESS_PLAN_RETROACTIVE_SCOPE", `已修改路径不能事后取得更大的修改范围：${path}`);
   }
+  if (expanded.length)
+    throw new AppError("BUSINESS_PLAN_RETROACTIVE_SCOPE", `已修改路径不能事后取得更大的修改范围：${expanded[0]}`, { expanded_paths: expanded });
   if (Buffer.byteLength(JSON.stringify(record)) > 96_000) throw new AppError("BUSINESS_PLAN_LIMIT", "业务计划过大，请缩小本次业务范围");
   if ((await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline)).hash !== snapshot.hash)
     throw new AppError("REVIEW_SNAPSHOT_CHANGED", "建立业务计划期间代码变化，请重新核对");

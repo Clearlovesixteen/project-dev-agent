@@ -33,7 +33,7 @@ async function setup(t: test.TestContext, openTask = true) {
   const opened = openTask ? await call("task_open", { requirement: "保留另一会话的任务以验证读取隔离", acceptance_criteria: [{ id: "keep", description: "原任务保持" }] }) : undefined;
   const taskId = opened?.data.id as string | undefined, store = new TaskStore(fixture.path), original = taskId ? JSON.stringify(await store.load(taskId)) : undefined;
   const run = (command: string, extra: Record<string, unknown> = {}) => new Promise<Record<string, any>>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(installed, "runtime/hooks.mjs")], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [join(installed, "runtime/hooks.mjs")], { env, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("只读钩子未在宿主预算内完成")); }, 8000);
     child.stdout.on("data", part => { stdout += part; }); child.stderr.on("data", part => { stderr += part; });
@@ -91,6 +91,11 @@ test("当前操作系统真实执行读取管道，发布钩子不要求接管�
 test("真实发布钩子：nl和stdin范围阅读在无任务或其他会话任务下均放行，写入仍被阻止", async t => {
   for (const openTask of [false, true]) await t.test(openTask ? "保留其他会话任务" : "不创建阅读任务", async t => {
     const s = await setup(t, openTask);
+    // 桌面 exec_command 使用 cmd/workdir；复现复合查询，并核对带真实修改的命令仍受保护。
+    const query = "git status --short --branch && git log -8 --date=iso --pretty=format:'%h %ad %an %s' && printf '\\n--- branches ---\\n' && git branch -vv && rg --files src | head -80";
+    const hostInput = (cmd: string) => ({ tool_name: "exec_command", tool_input: { cmd, workdir: s.fixture.path } });
+    assert.equal((await s.run(query, hostInput(query))).hookSpecificOutput?.permissionDecision, undefined);
+    assert.equal((await s.run(query, hostInput(query + " && touch src/unplanned"))).hookSpecificOutput?.permissionDecision, "deny");
     for (const command of ["nl -ba src/auth.js", "nl -ba src/auth.js | sed -n '1,2p'", "cat src/auth.js | sed -n '1,2p'",
       "git status --short && nl -ba src/auth.js", "bash -lc 'nl -ba src/auth.js | head -n 2'"])
       assert.equal((await s.run(command)).hookSpecificOutput?.permissionDecision, undefined, command);

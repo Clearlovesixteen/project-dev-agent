@@ -7,12 +7,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { TaskSchema } from "../src/domain/task.js";
 import { ToolResultSchema } from "../src/domain/result.js";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 
 test("real STDIO MCP client discovers the tools and completes open/update/check without confusing writer coverage with review", { timeout: 60_000 }, async (t) => {
   const fixture = await createGitFixture();
   t.after(fixture.cleanup);
-  const transport = new StdioClientTransport({ command: process.execPath,
+  const transport = new StdioClientTransport({ command: process.execPath, env: fixtureProcessEnvironment(fixture.root),
     args: [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "serve", "--project", fixture.path], stderr: "pipe" });
   const client = new Client({ name: "project-dev-integration", version: "0.1.0" });
   t.after(async () => { await client.close(); });

@@ -10,7 +10,7 @@ import { TaskService } from "../src/task-service.js";
 import { TaskSchema } from "../src/domain/task.js";
 import { runValidation } from "../src/quality/validation-runner.js";
 import { compactTaskReceipt } from "../src/tools/task-receipt.js";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 import { withImplementationBasis } from "./helpers/implementation-basis.js";
 const execute = promisify(execFile);
 async function setup(t: {after(action: () => Promise<void>): void}, code = "console.log('检查确实执行');", timeout_ms = 10000) {
@@ -39,7 +39,7 @@ test("真实检查未运行时，自报 passed 和完整验收不能关闭生产
 test("CLI 执行器实际运行并保存真实退出码，MCP 可核对并用于关闭", async t => {
   const {fixture,service,task}=await setup(t);
   const cli=fileURLToPath(new URL("../src/cli.js",import.meta.url));
-  const env={...process.env};delete env.NODE_TEST_CONTEXT;
+  const env = fixtureProcessEnvironment(fixture.root);
   const result=JSON.parse((await execute(process.execPath,[cli,"validation","run","--project",fixture.path,"--task-id",task.id,"--check-id","syntax"],{env})).stdout);
   assert.equal(result.code,"VALIDATION_PASSED"); assert.equal(result.data.exit_code,0);assert.match(result.data.output,/检查确实执行/);
   const saved=JSON.parse(await readFile(result.data.log_reference,"utf8"));assert.equal(saved.id,result.data.id);

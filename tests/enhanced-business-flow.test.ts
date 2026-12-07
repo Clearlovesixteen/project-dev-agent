@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { interactionStorage } from "../src/workflow/interaction.js";
@@ -21,6 +21,7 @@ import type { RuleV3 } from "../src/understanding/model-contracts.js";
 import type { BusinessPlan } from "../src/quality/business-plan-contracts.js";
 import { createGitFixture } from "./helpers/create-git-fixture.js";
 import { withImplementationBasis } from "./helpers/implementation-basis.js";
+import { compactTaskReceipt } from "../src/tools/task-receipt.js";
 
 const ruleId = "sync-permission", modelId = "purchase-sync", deltaId = "requested-sync";
 const policyFile = "src/purchase-policy.mjs", consumerFile = "src/purchase-list.mjs", testFile = "test/purchase-sync.test.mjs";
@@ -146,7 +147,22 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
   await update({ acceptance_criteria: criteria, business_plan: { ...plan, input_items: [{ ...plan.input_items[0], quote: "自行增加用户没有写的要求" }, plan.input_items[1]] } }, "BUSINESS_INPUT_QUOTE");
   const changeItems = [policyFile, testFile].map((path, index) => ({ id: `modify-${index}`, action: "modify", target_path: path,
     requirement: "采购同步权限与行为验证", rationale: "改动范围来自已核对的规则与测试", sources: [{ kind: "code", reference: path }], status: "pending" }));
-  await update({ acceptance_criteria: criteria, business_plan: plan, change_items: changeItems });
+  const savedPlan = await update({ acceptance_criteria: criteria, business_plan: plan, change_items: changeItems });
+  if (mode === "sdd") {
+    const receipt = compactTaskReceipt(savedPlan, true).data as { business_plan_status: string; business_plan_fingerprint: string };
+    assert.equal(receipt.business_plan_status, "saved");
+    assert.equal(receipt.business_plan_fingerprint, task.business_plans!.at(-1)!.fingerprint);
+    // 当前模型来源仍然有效，同时制造两项已发生的范围外改动。
+    const extra = ["src/extra-a.mjs", "src/extra-b.mjs"];
+    for (const path of extra) await put(path, "export const added = true;\n");
+    const support = (paths: string[]) => paths.map(path => ({ ...plan.supporting_changes[0]!, path }));
+    const denied = await update({ business_plan: { ...plan, supporting_changes: support([policyFile, consumerFile, ...extra]) } }, "BUSINESS_PLAN_SHARED_SCOPE");
+    assert.deepEqual(denied.data, { protected_paths: [policyFile, consumerFile], expanded_paths: extra });
+    const late = await update({ business_plan: { ...plan, supporting_changes: support(extra) } }, "BUSINESS_PLAN_RETROACTIVE_SCOPE");
+    assert.deepEqual(late.data, { expanded_paths: extra });
+    assert.equal(task.business_plans!.length, 1);
+    for (const path of extra) await rm(join(binding.root, path));
+  }
   assert.equal(task.business_plans![0]!.targets[0]!.bindings[0]!.initial.resolution, existing ? "resolved" : "planned");
   // 用同一份已登记计划核对 PRD、SDD 的修改位置。另一会话应得到正常只读摘要与缺口。
   const projection = async () => {
@@ -181,7 +197,8 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
   const check = { id: "scenarios", description: "运行采购同步的命名场景", command: "node", args: ["--test", testFile],
     behavior_report: "node-test", acceptance_ids: criteriaIds };
   await update({ validation_plan: { checks: [{ ...check, args: ["-e", "process.exit(0)"] }] } }, "BUSINESS_TEST_ADAPTER_COMMAND");
-  await update({ validation_plan: { checks: [check] } });
+  const savedChecks = await update({ validation_plan: { checks: [check] } });
+  if (mode === "sdd") assert.equal((compactTaskReceipt(savedChecks).data as { business_plan_status: string }).business_plan_status, "retained");
   const skipped = await runValidation(binding, task.id, check.id);
   assert.equal(skipped.outcome, "ok", JSON.stringify(skipped));
   const pending = (await quality()).business_plan;

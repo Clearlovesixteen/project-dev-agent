@@ -43,4 +43,9 @@ export const BusinessPlanRecord = z.object({ input: BusinessPlanInput, targets: 
   recorded_at: z.string().datetime({ offset: true }), recorded_snapshot: ReviewSnapshotSchema,
 }).strict();
 export type BusinessPlan = z.infer<typeof BusinessPlanInput>;
+/** 行为和约束至少关联一个有命名场景的验收项，输入诊断与保存业务计划使用同一规则。 */
+export function needsScenario(item: BusinessPlan["input_items"][number], scenarios: BusinessPlan["scenarios"]) {
+  return (item.kind === "behavior" || item.kind === "constraint")
+    && !scenarios.some(scenario => item.acceptance_ids.includes(scenario.acceptance_id));
+}
 export type BusinessPlanRecord = z.infer<typeof BusinessPlanRecord>;

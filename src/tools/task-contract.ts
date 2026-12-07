@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import type { ToolResult } from "../domain/result.js";
 import { domainGuidance } from "./task-guidance.js";
+import { fieldIssueMessage, independentPlanIssues, inputFieldIssues } from "./task-input-diagnostics.js";
 import { guidanceEnabled } from "../runtime/guidance-release.js";
 import { Interaction } from "../workflow/interaction.js";
 import { VERSION } from "../version.js";
@@ -85,8 +86,9 @@ export class TaskInputFailures {
       return { ...result, data: { ...fields, retry_same_input: false, required_action: guide.instruction } };
     }
     const { instruction, ...structured } = guide;
+    const planIssues = result.code.startsWith("BUSINESS_") ? independentPlanIssues(input) : [];
     return { ...result, data: { ...prior, retry_same_input: false, required_action: instruction,
-      guidance_v1: { ...structured, ...(duplicate ? { repeated_failure: true } : {}) } } };
+      guidance_v1: { ...structured, ...(planIssues.length ? { plan_issues: planIssues } : {}), ...(duplicate ? { repeated_failure: true } : {}) } } };
   }
 
   diagnose(name: string, input: unknown, error: z.ZodError): ToolResult {
@@ -98,10 +100,13 @@ export class TaskInputFailures {
       : "读取当前工具契约，核对所列字段和允许的值。";
     const compact = compactGuidance(input);
     const issues = compact ? wireReferenceIssues(error, input) : [];
+    const fieldIssues = compact ? inputFieldIssues(error, input) : [];
+    const planIssues = compact ? independentPlanIssues(input) : [];
     const contract = compact ? this.contractReference(name, input, hint) : undefined;
     const instruction = contract?.contract_state === "reference" ? "按本会话已取得的契约修正所列字段。" : hint;
     return { outcome: "error", code, data: { fields, retry_same_input: false, ...(compact ? { guidance_v1: { action: "repair_input", tool: name, ...contract,
-      fields, retry_same_input: false, ...(issues.length ? { reference_issues: issues } : {}) } } : {}) }, diagnostics: [{ code,
-      message: (duplicate ? "重复的无效请求已停止。 " : "") + instruction + " 仅在修正参数后重新提交。" }] };
+      fields, field_issues: fieldIssues, retry_same_input: false, ...(planIssues.length ? { plan_issues: planIssues } : {}),
+      ...(issues.length ? { reference_issues: issues } : {}) } } : {}) }, diagnostics: [{ code,
+      message: (duplicate ? "重复的无效请求已停止。 " : "") + fieldIssueMessage(fieldIssues[0]) + instruction + " 仅在修正参数后重新提交。" }] };
   }
 }

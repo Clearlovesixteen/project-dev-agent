@@ -3,13 +3,14 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fixtureProcessEnvironment } from "./create-git-fixture.js";
 
 /** 运行实际发布的 SessionStart 入口，等到子进程退出后再验证输出和事件落盘。 */
 export function runSlowSessionStart(home: string, input: { session_id: string; cwd: string; source?: string; prompt?: string }) {
   const preload = new URL("./slow-diagnostic-append.js", import.meta.url).href;
   const entry = fileURLToPath(new URL("../../../plugins/project-dev-agent/runtime/hooks.mjs", import.meta.url));
   const child = spawnSync(process.execPath, ["--import", preload, entry], {
-    env: { ...process.env, CODEX_HOME: home }, encoding: "utf8", timeout: 9000,
+    env: { ...fixtureProcessEnvironment(home), CODEX_HOME: home }, encoding: "utf8", timeout: 9000,
     input: JSON.stringify({ hook_event_name: "SessionStart", ...input }),
   });
   assert.ifError(child.error);

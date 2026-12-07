@@ -230,6 +230,7 @@ try {
 } finally {
   await Promise.allSettled(clients.map((client) => client.close()));
   if (http?.listening) await new Promise((done) => http.close(done));
-  if (process.env.PROJECT_DEV_KEEP_VERIFY !== "1") await rm(temporary, { recursive: true, force: true });
+  // 宿主退出后 Git 可能仍在释放最后一个暂存目录，短暂的 ENOTEMPTY 不应覆盖验收结果。
+  if (process.env.PROJECT_DEV_KEEP_VERIFY !== "1") await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   else console.error(`Verification kept at ${temporary}`);
 }

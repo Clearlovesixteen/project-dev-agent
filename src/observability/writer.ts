@@ -76,8 +76,8 @@ export class DiagnosticWriter {
   constructor(home?: string, configuration?: RuntimeConfig) {
     this.home = home ?? new RuntimeSettings().home;
     this.configuration = configuration;
-    // 测试必须显式传入隔离目录，不能将测试运行写入开发者的真实诊断。
-    this.suppressed = !home && !!process.env.NODE_TEST_CONTEXT && !process.env.CODEX_HOME;
+    // 测试宿主可能继承真实 CODEX_HOME；只有显式注入的诊断目录用于测试记录。
+    this.suppressed = !home && !!process.env.NODE_TEST_CONTEXT;
   }
   private async files() {
     return this.filesPromise ??= runtimeFiles(this.home);

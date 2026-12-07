@@ -6,13 +6,19 @@ import { RelativePathSchema } from "../domain/common.js";
 import type { ValidationPlanInput, ValidationRun } from "./validation-contracts.js";
 
 type Check = ValidationPlanInput["checks"][number];
+/** 输入预检和终端执行共用同一套命名测试约束，避免提示和实际执行能力分叉。 */
+export function supportsBehaviorCommand(check: Pick<Check, "command" | "args">): boolean {
+  const targets = check.args.filter(arg => arg !== "--test");
+  return check.command === "node" && check.args.length === targets.length + 1 && targets.length > 0
+    && targets.every(arg => RelativePathSchema.safeParse(arg).success && /\.(?:[cm]?js)$/.test(arg)
+      && !/[\*?\[\]]/.test(arg) && !arg.startsWith("-"));
+}
 /** 首版只接入有明确事件协议的 Node 测试；其他检查继续原流程，不能把退出码冒充场景结果。 */
 export function behaviorArguments(check: Check): string[] {
   if (!check.behavior_report) return check.args;
   const targets = check.args.filter(arg => arg !== "--test");
-  if (check.command !== "node" || check.args.filter(arg => arg === "--test").length !== 1 || !targets.length
-    || targets.some(arg => !RelativePathSchema.safeParse(arg).success || !/\.(?:[cm]?js)$/.test(arg) || /[\*?\[\]]/.test(arg) || arg.startsWith("-")))
-    throw new AppError("BUSINESS_TEST_ADAPTER_COMMAND", "Node 场景检查使用 node --test 加明确的 JS 测试文件；不能使用 -e、shell、通配符或自定义报告器");
+  if (!supportsBehaviorCommand(check))
+    throw new AppError("BUSINESS_TEST_ADAPTER_COMMAND", "检查 " + check.id + " 的命名场景需使用 node --test 和明确的 .js/.mjs/.cjs 测试文件。包脚本可单独登记为普通检查。", { check_id: check.id });
   const reporter = fileURLToPath(new URL(import.meta.url.endsWith(".mjs") ? "./behavior-reporter.mjs" : "./behavior-reporter.js", import.meta.url));
   return ["--test", `--test-reporter=${reporter}`, ...targets];
 }

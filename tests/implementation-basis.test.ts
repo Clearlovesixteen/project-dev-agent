@@ -7,7 +7,7 @@ import { TaskService } from "../src/task-service.js";
 import { TaskSchema } from "../src/domain/task.js";
 import { bindWorktree } from "../src/git/index.js";
 import { digest } from "../src/knowledge/document.js";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 
 async function basis(root: string) {
   const text = await readFile(join(root, "src/auth.js"), "utf8");
@@ -185,7 +185,7 @@ test("真实 STDIO 接收通用实现依据，重启后保留决策及未完成�
   const { fileURLToPath } = await import("node:url");
   const connect = async () => {
     const client = new Client({ name: "basis-regression", version: "1" }); t.after(() => client.close());
-    const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)); delete env.NODE_TEST_CONTEXT;
+    const env = fixtureProcessEnvironment(fixture.root);
     await client.connect(new StdioClientTransport({ command: process.execPath, env, args: [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "serve", "--project", fixture.path], stderr: "pipe" }));
     return client;
   };

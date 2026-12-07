@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 import { withImplementationBasis } from "./helpers/implementation-basis.js";
 import { ruleFingerprint } from "../src/understanding/model-evidence.js";
 import { digest } from "../src/knowledge/document.js";
@@ -16,7 +16,7 @@ const execute = promisify(execFile);
 test("真实发布运行文件贯通：草案、终端执行、场景验收、模型回写和重启关闭", async t => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
   const runtime = fileURLToPath(new URL("../../plugins/project-dev-agent/runtime/cli.mjs", import.meta.url));
-  const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string,string] => entry[1] !== undefined)); delete env.NODE_TEST_CONTEXT;
+  const env = fixtureProcessEnvironment(fixture.root);
   const connect = async () => { const client = new Client({name:"development-lifecycle",version:"1"}); t.after(()=>client.close());
     await client.connect(new StdioClientTransport({command:process.execPath,args:[runtime,"serve","--project",fixture.path],env,stderr:"pipe"})); return client; };
   const first = await connect();

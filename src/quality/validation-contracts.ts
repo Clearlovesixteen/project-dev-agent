@@ -10,7 +10,7 @@ export const ValidationPlanInputSchema = z.object({
     timeout_ms: z.number().int().min(100).max(120_000).default(60_000),
     acceptance_ids: z.array(IdSchema).min(1).max(100),
     source_paths: z.array(RelativePathSchema).max(10).default([]),
-    behavior_report: z.literal("node-test").optional(),
+    behavior_report: z.literal("node-test").optional().describe("仅用于 node --test 加明确的 .js/.mjs/.cjs 文件以采集命名场景。pnpm/tsx 等普通检查省略此字段。"),
   }).strict()).max(20),
   not_applicable_reason: z.string().trim().min(10).max(2000).optional(),
 }).strict().superRefine((plan, ctx) => {

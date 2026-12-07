@@ -25,8 +25,13 @@ function gitCommand(args: string[]): CommandClass {
   if (options.some(arg => /^(?:--output|--ext-diff|--textconv|--no-index|--exec)(?:=|$)/.test(arg))) return "unknown";
   if (["fetch", "pull", "switch", "worktree"].includes(action) || action === "checkout" && ["-b", "-B"].includes(rest[0] ?? "")) return "management";
   if (action === "branch") {
-    if (!rest.length || rest.includes("--list") && !options.some(arg => /^-(?:[dDmMcC]|-delete|-move|-copy)/.test(arg))) return "read_only";
-    return rest.every(arg => ["--show-current", "-a", "-r"].includes(arg)) ? "read_only" : "write";
+    // -v/-vv 和 -a/-r 的组合只展示分支。名称参数只有显式 --list 时才是过滤条件。
+    const listing = options.includes("--list") || options.includes("-l");
+    const display = (arg: string) => /^-[arv]+$/.test(arg)
+      || ["--list", "-l", "--show-current", "--all", "--remotes", "--verbose"].includes(arg);
+    const safeOptions = options.every(arg => display(arg) || listing && (!arg.startsWith("-")
+      || /^--(?:no-)?(?:merged|contains)(?:=|$)|^--(?:points-at|sort|format)(?:=|$)/.test(arg)));
+    return safeOptions && (rest.length === options.length || listing) ? "read_only" : "write";
   }
   if (["status", "diff", "show", "log", "ls-files", "rev-parse", "check-ignore", "--version"].includes(action)) return "read_only";
   return ["add", "commit", "reset", "restore", "checkout", "merge", "rebase", "cherry-pick", "clean", "apply"].includes(action) ? "write" : "unknown";

@@ -6,13 +6,13 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ToolResultSchema } from "../src/domain/result.js";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 
 test("installed protocol scans structure, persists a model and restores it across MCP restarts", async (t) => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
   const connect = async () => {
     const client = new Client({ name: "understanding-integration", version: "1.0" }); t.after(() => client.close());
-    const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)); delete env.NODE_TEST_CONTEXT;
+    const env = fixtureProcessEnvironment(fixture.root);
     await client.connect(new StdioClientTransport({ command: process.execPath, env, args: [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "serve", "--workspace", fixture.root], stderr: "pipe" }));
     return client;
   };
@@ -39,7 +39,7 @@ test("新版模型通过真实 MCP 创建、按规则读取、局部修订并跨
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
   const connect = async () => {
     const client = new Client({ name: "business-model-integration", version: "1" }); t.after(() => client.close());
-    const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)); delete env.NODE_TEST_CONTEXT;
+    const env = fixtureProcessEnvironment(fixture.root);
     await client.connect(new StdioClientTransport({ command: process.execPath, env,
       args: [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "serve", "--workspace", fixture.root], stderr: "pipe" }));
     return client;

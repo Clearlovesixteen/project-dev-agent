@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 import { runSlowSessionStart } from "./helpers/run-slow-session-start.js";
 import { DIAGNOSTIC_NOTICE, RuntimeSettings } from "../src/runtime/config.js";
 import { PluginSettings } from "../src/plugin-settings.js";
@@ -20,7 +20,8 @@ const packagedRoot = fileURLToPath(new URL("../../plugins/project-dev-agent/", i
 const entry = join(packagedRoot, "runtime/hooks.mjs");
 async function run(home: string, input: string, end = true, extraEnv: NodeJS.ProcessEnv = {}, executable = entry) {
   return new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
-    const child = spawn(process.execPath, [executable], { env: { ...process.env, CODEX_HOME: home, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
+    // 独立进程模拟真实 Codex 宿主，用已配置的夹具目录运行，不继承 node:test 的进程标记。
+    const child = spawn(process.execPath, [executable], { env: { ...fixtureProcessEnvironment(home), CODEX_HOME: home, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("独立钩子未在外部测试预算内结束")); }, 9000);
     child.stdout.on("data", part => { stdout += part; }); child.stderr.on("data", part => { stderr += part; });

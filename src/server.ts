@@ -1,6 +1,7 @@
 import { recordFeedback } from "./feedback/service.js";
 import { FeedbackInputSchema } from "./feedback/contracts.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, McpError, ReadResourceRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { resolve } from "node:path";
 import { AppError } from "./domain/error.js";
@@ -134,6 +135,11 @@ export function createServer(
         "新需求先用 project_context(view:'compact') 获取相关实施依据，阅读项目规范、同类实现、组件与封装，再登记验收和修改范围。同一任务续作先 task_check(mode:'resume')。索引缺失或受影响来源过期时扫描。已读依据、决策和更新尽量一次提交，使用 response_view:'compact'。语义或范围变化时补充受影响的证据。收尾时执行真实验证和完整 task_check，再更新受影响的业务模型；MCP 不执行项目脚本。记录默认简体中文，保留原话和代码。",
     },
   );
+  // Codex 打开会话时会探测两种资源目录。项目资料由带仓库范围校验的工具提供。
+  server.server.registerCapabilities({ resources: {} });
+  server.server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [] }));
+  server.server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: [] }));
+  server.server.setRequestHandler(ReadResourceRequestSchema, () => { throw new McpError(-32002, "未注册此 MCP 资源"); });
   instrumentMcp(server, plugin?.home);
   // instructions 与工具 annotations 是给客户端的执行提示，不替代后端校验或用户授权。
   if (plugin) {

@@ -93,7 +93,7 @@ export function instrumentMcp(server: McpServer, home?: string) {
           const full = result as { structuredContent: ToolResult };
           const compact = raw && typeof raw === "object" && "response_view" in raw && raw.response_view === "compact";
           const advised = failures.adviseAfterExecution(name, raw, full.structuredContent);
-          const view = compact ? compactTaskReceipt(advised) : advised;
+          const view = compact ? compactTaskReceipt(advised, name === "task_update" && !!(raw as Record<string, unknown>).business_plan) : advised;
           if (view !== full.structuredContent) return { ...full, structuredContent: view, content: [{ type: "text", text: JSON.stringify(view) }] };
         }
         return result;

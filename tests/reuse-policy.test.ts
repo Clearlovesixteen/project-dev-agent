@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { devNull } from "node:os";
 import { join } from "node:path";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 import { bindWorktree } from "../src/git/index.js";
 import { ProjectFiles } from "../src/storage/project-files.js";
 import { UnderstandingService } from "../src/understanding/service.js";
@@ -158,7 +158,7 @@ test("真实 STDIO 在新模块查询中返回旧入口，并在重启后保留�
   const { fileURLToPath } = await import("node:url");
   const connect = async () => {
     const client = new Client({ name: "reuse-regression", version: "1" }); t.after(() => client.close());
-    const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)); delete env.NODE_TEST_CONTEXT;
+    const env = fixtureProcessEnvironment(fixture.root);
     await client.connect(new StdioClientTransport({ command: process.execPath, env, args: [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "serve", "--project", fixture.path], stderr: "pipe" }));
     return client;
   };

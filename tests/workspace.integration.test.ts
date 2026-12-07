@@ -15,7 +15,7 @@ import { ProjectFiles } from "../src/storage/project-files.js";
 import { createSample } from "../src/sample/create.js";
 import { TaskService } from "../src/task-service.js";
 import { Workspace } from "../src/workspace.js";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 
 const request = { requirement: "Review existing account behavior", acceptance_criteria: [{ id: "review", description: "Review the existing sources" }] };
 function git(path: string, args: string[]): string {
@@ -120,7 +120,7 @@ test("one STDIO connection routes independent projects and recovers tasks after 
   async function connect() {
     const client = new Client({ name: "workspace-test", version: "1.0.0" });
     clients.push(client);
-    await client.connect(new StdioClientTransport({ command: process.execPath,
+    await client.connect(new StdioClientTransport({ command: process.execPath, env: fixtureProcessEnvironment(fixture.root),
       args: [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "serve", "--workspace", fixture.root], stderr: "pipe" }));
     return client;
   }

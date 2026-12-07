@@ -11,6 +11,18 @@ import { uploadDiagnostics } from "../src/observability/uploader.js";
 
 async function home(t: test.TestContext) { const path = await mkdtemp(join(tmpdir(), "pda-diagnostics-")); t.after(() => rm(path, { recursive: true, force: true })); return path; }
 
+// 测试宿主继承的 CODEX_HOME 可能正是用户的目录。只有显式注入的夹具可以落盘。
+test("测试进程继承环境目录时，隐式诊断保持静默，显式夹具仍可写入", async t => {
+  const directory = await home(t), previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = directory;
+  t.after(() => { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; });
+  await new RuntimeSettings(directory).configure({ apply: true, expected_revision: null, diagnostics: { local: true, upload: false } });
+  assert.equal(await new DiagnosticWriter().record("hook.received"), false);
+  const explicit = new DiagnosticWriter(directory);
+  assert.equal(await explicit.record("hook.received"), true);
+  assert.equal((await explicit.read()).events.length, 1);
+});
+
 test("诊断设置单独保存，缺少告知或接收端时拒绝远程上报，状态不返回凭证", async (t) => {
   const root = await home(t), settings = new RuntimeSettings(root);
   assert.equal((await settings.status()).mode, "auto");

@@ -10,6 +10,11 @@ export interface GitFixture {
   cleanup(): Promise<void>;
 }
 
+/** 给测试 CLI 和 STDIO 子进程指定隔离的用户目录，避免样本读写维护者的真实诊断。 */
+export function fixtureProcessEnvironment(root: string) {
+  return { HOME: root, USERPROFILE: root, CODEX_HOME: join(root, ".codex"), PATH: process.env.PATH ?? "" };
+}
+
 export async function createGitFixture(): Promise<GitFixture> {
   const root = await mkdtemp(join(tmpdir(), "project-dev-agent-sample-"));
   try {

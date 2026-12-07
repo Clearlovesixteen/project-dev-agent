@@ -29,6 +29,8 @@ test("Windows 原生读取、exe 名称和调用运算符可确定为只读", as
 
 test("只读命令链、宿主 shell 包装和 Git 工作目录参数不会进入修改检查", async t => {
   for (const command of [
+    "git status --short --branch && git log -8 --date=iso --pretty=format:'%h %ad %an %s' && printf '\\n--- branches ---\\n' && git branch -vv && printf '\\n--- recent files ---\\n' && rg --files src/pages src/components | head -80",
+    "git branch --all --verbose", "git branch -avv",
     'pwd; rg -n "load|invoke" src', 'rg -n "load|invoke" src | head -n 20',
     'cd src && cat index.js', 'git -C /work/sample status --short',
     'git --no-pager diff -- src/index.js', 'git branch --list "feature/*"',
@@ -52,6 +54,7 @@ test("管道中含写入、重定向和执行扩展时仍进入修改检查", as
     'rg --pre=node load src', 'rg --pre node load src',
     'rg --hostname-bin=/tmp/script load src', 'sed -i "s/a/b/" src/index.js',
     'git diff --output=result.txt', 'git branch -D other',
+    'git branch -vv new-feature', 'git branch --list --set-upstream-to=origin/main', 'git branch -v -m renamed',
     'file -C -m custom.magic',
     'sh -c \'cat src/index.js; touch result.txt\'',
     'nl -ba src/index.js > result.txt', 'nl -ba src/index.js | tee result.txt',
