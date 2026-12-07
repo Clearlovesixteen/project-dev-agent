@@ -10,7 +10,8 @@ fs.open = async (path, flags, mode) => {
   if (typeof path === "string" && /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(basename(path))
       && typeof flags === "number" && (flags & constants.O_APPEND) !== 0) {
     await fs.writeFile(join(process.env.CODEX_HOME!, "slow-append-observed"), "1");
-    await delay(120);
+    // 挂盘场景要超出宿主预算，验证命令退出由钩子自身限定。
+    await delay(process.env.PDA_FIXTURE_STALL_APPEND === "1" ? 30_000 : 120);
   }
   return open(path, flags, mode);
 };

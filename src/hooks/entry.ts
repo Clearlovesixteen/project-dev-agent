@@ -56,6 +56,13 @@ function finish(result: Record<string, unknown>, flushSession?: FlushSessionDiag
     // 正常 SessionStart 在这里连同 skipped 或 emitted 一次落盘。超时降级只记录实际写出的输出。
     if (flushSession) await flushSession(emitted);
     else if (emitted) await bestEffort(() => new DiagnosticWriter().record("context.emitted", emitted), 50);
+    if (!expired && pendingInput?.hook_event_name === "PreToolUse") {
+      // 决策已写入 stdout。让仍在追加的本地诊断完成并解锁，空闲进程直接退出。
+      // 慢盘最多占用 500 毫秒收尾，且不能延长原有写前检查的总预算。
+      process.exitCode = 0;
+      setTimeout(() => process.exit(0), Math.max(1, Math.min(500, 7500 - (performance.now() - started)))).unref();
+      return;
+    }
     process.exit(0);
   });
 }

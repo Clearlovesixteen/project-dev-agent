@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { createGitFixture } from "./helpers/create-git-fixture.js";
+import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 import { RuntimeSettings } from "../src/runtime/config.js";
 import { TaskStore } from "../src/storage/task-store.js";
 import { DiagnosticWriter } from "../src/observability/writer.js";
@@ -16,13 +16,15 @@ import { handleHook } from "../src/hooks/handler.js";
 const installed = fileURLToPath(new URL("../../plugins/project-dev-agent/", import.meta.url));
 const execute = promisify(execFile);
 async function setup(t: test.TestContext, openTask = true) {
-  const fixture = await createGitFixture(); t.after(fixture.cleanup);
+  const fixture = await createGitFixture();
+  const client = new Client({ name: "readonly-regression", version: "1" });
+  // 子进程先关闭文件，再移除工作树；Windows 不能删除仍被占用的文件。
+  t.after(async () => { try { await client.close(); } finally { await fixture.cleanup(); } });
   const home = join(fixture.root, "readonly-home"); await mkdir(home);
   await new RuntimeSettings(home).configure({ apply: true, expected_revision: null, mode: "auto", diagnostics: { upload: false } });
-  const env = { PATH: process.env.PATH ?? "", HOME: home, CODEX_HOME: home };
-  const client = new Client({ name: "readonly-regression", version: "1" });
+  // MCP 与原生钩子继承相同的系统变量，两者只向隔离的 Codex 目录落盘。
+  const env = { ...getDefaultEnvironment(), ...fixtureProcessEnvironment(home), CODEX_HOME: home };
   await client.connect(new StdioClientTransport({ command: process.execPath, args: ["runtime/cli.mjs", "serve", "--plugin"], cwd: installed, env, stderr: "pipe" }));
-  t.after(() => client.close());
   const call = async (name: string, input: Record<string, unknown> = {}, session = "task-owner") => {
     const result = await client.callTool({ name, arguments: { project: fixture.path, ...input,
       interaction: { session_id: session, turn_id: `${session}-turn` } } });
@@ -32,8 +34,8 @@ async function setup(t: test.TestContext, openTask = true) {
   await call("project_prepare", { apply: true }); await call("project_scan");
   const opened = openTask ? await call("task_open", { requirement: "保留另一会话的任务以验证读取隔离", acceptance_criteria: [{ id: "keep", description: "原任务保持" }] }) : undefined;
   const taskId = opened?.data.id as string | undefined, store = new TaskStore(fixture.path), original = taskId ? JSON.stringify(await store.load(taskId)) : undefined;
-  const run = (command: string, extra: Record<string, unknown> = {}) => new Promise<Record<string, any>>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(installed, "runtime/hooks.mjs")], { env, stdio: ["pipe", "pipe", "pipe"] });
+  const run = (command: string, extra: Record<string, unknown> = {}, options: { nodeArgs?: string[]; env?: NodeJS.ProcessEnv } = {}) => new Promise<Record<string, any>>((resolve, reject) => {
+    const child = spawn(process.execPath, [...(options.nodeArgs ?? []), join(installed, "runtime/hooks.mjs")], { env: { ...env, ...options.env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("只读钩子未在宿主预算内完成")); }, 8000);
     child.stdout.on("data", part => { stdout += part; }); child.stderr.on("data", part => { stderr += part; });
@@ -52,9 +54,32 @@ test("真实发布钩子：其他会话有任务也允许正则读取，既不�
     assert.equal((await s.run(command)).hookSpecificOutput?.permissionDecision, undefined, command);
   await s.unchanged();
   const events = (await new DiagnosticWriter(s.home).read()).events;
-  assert.ok(events.some(event => event.event_name === "decision.recorded" && event.reason_code.startsWith("COMMAND_READ_ONLY_")));
+  assert.ok(events.some(event => event.event_name === "decision.recorded" && event.reason_code.startsWith("COMMAND_READ_ONLY_")),
+    `未收到读取决策，已落盘的事件为 ${[...new Set(events.map(event => event.event_name + "/" + event.reason_code))].join(", ")}`);
   assert.ok(!JSON.stringify(events).includes("loadDetails|invoke"));
   assert.ok(!JSON.stringify(events).includes(s.fixture.path));
+});
+
+test("真实发布钩子：只读决策遇到慢盘仍能完成追加和释放锁", async t => {
+  const s = await setup(t, false);
+  const preload = new URL("./helpers/slow-diagnostic-append.js", import.meta.url).href;
+  const output = await s.run("cat src/auth.js | head -n 2", {}, { nodeArgs: ["--import", preload] });
+  assert.deepEqual(output, {});
+  assert.equal(await readFile(join(s.home, "slow-append-observed"), "utf8"), "1");
+  // 子进程已经退出，成功追加的决策在项目中只能出现一次。
+  const events = (await new DiagnosticWriter(s.home).read()).events;
+  assert.equal(events.filter(event => event.event_name === "decision.recorded" && event.reason_code.startsWith("COMMAND_READ_ONLY_")).length, 1);
+  const files = await readdir(join(s.home, "project-dev-agent/telemetry/events"));
+  assert.ok(files.every(file => !file.endsWith(".lock")), "返回后已释放当天的写锁");
+});
+
+test("真实发布钩子：诊断追加一直挂起也能在宿主预算内放行，后续调用恢复写入", async t => {
+  const s = await setup(t, false);
+  const preload = new URL("./helpers/slow-diagnostic-append.js", import.meta.url).href;
+  const output = await s.run("cat src/auth.js | head -n 2", {}, { nodeArgs: ["--import", preload], env: { PDA_FIXTURE_STALL_APPEND: "1" } });
+  assert.deepEqual(output, {});
+  assert.equal(await readFile(join(s.home, "slow-append-observed"), "utf8"), "1");
+  assert.equal(await new DiagnosticWriter(s.home).record("decision.recorded", { reason: "STALLED_APPEND_RECOVERED" }), true);
 });
 
 test("读取上下文后 Windows 命令仍无任务门禁；真实跨会话修改继续拒绝", async t => {
