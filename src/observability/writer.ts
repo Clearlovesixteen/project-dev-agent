@@ -1,3 +1,4 @@
+import { notifyDiagnosticWrite } from "./upload-scheduler.js";
 import { projectionMetrics } from "./projection-metrics.js";
 import { constants } from "node:fs";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
@@ -162,6 +163,7 @@ export class DiagnosticWriter {
         });
         written ||= accepted;
       }
+      if (written) notifyDiagnosticWrite(this.home);
       return written;
     } catch { return false; } // 采集异常不改变原工具或业务操作的结果。
   }

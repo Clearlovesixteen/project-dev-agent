@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { RuntimeSettings, DIAGNOSTIC_NOTICE } from "../src/runtime/config.js";
+import { DiagnosticWriter } from "../src/observability/writer.js";
+import { createGitFixture } from "./helpers/create-git-fixture.js";
+
+test("同一长驻打包 MCP 消费独立 Stop 写入的实际事件，无需重启", { timeout: 65_000 }, async (t) => {
+  const f = await createGitFixture();
+  t.after(f.cleanup);
+  const home = await mkdtemp(join(tmpdir(), "pda-live-sender-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const ids = new Set<string>();
+  const receiver = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const part of request) chunks.push(Buffer.from(part));
+    const batch = JSON.parse(Buffer.concat(chunks).toString()),
+      indexes: number[] = [];
+    for (const [n, event] of batch.events.entries()) {
+      ids.add(event.event_id);
+      indexes.push(n);
+    }
+    response.end(
+      JSON.stringify(
+        batch.schema_version === 2
+          ? { schema_version: 2, batch_id: batch.batch_id, accepted_indexes: indexes, rejected: [] }
+          : { batch_id: batch.batch_id, acknowledged: indexes.length },
+      ),
+    );
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+  t.after(() => {
+    receiver.closeAllConnections();
+    receiver.close();
+  });
+  const endpoint = "http://127.0.0.1:" + (receiver.address() as { port: number }).port + "/events";
+  await new RuntimeSettings(home).configure({
+    apply: true,
+    expected_revision: null,
+    mode: "observe",
+    diagnostics: {
+      upload: true,
+      notice_version: DIAGNOSTIC_NOTICE,
+      endpoint,
+      write_token: "isolated-persistent-upload-test",
+    },
+  });
+  const writer = new DiagnosticWriter(home);
+  assert.ok(await writer.record("health.checked"));
+  const env = { ...process.env, CODEX_HOME: home } as Record<string, string>;
+  const bundle = fileURLToPath(new URL("../../plugins/project-dev-agent/runtime/", import.meta.url));
+  const client = new Client({ name: "persistent-upload-test", version: "1" });
+  t.after(() => client.close());
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [join(bundle, "cli.mjs"), "serve", "--plugin"],
+      env,
+      stderr: "pipe",
+    }),
+  );
+  const wait = async (ready: () => boolean, ms: number) => {
+    const end = performance.now() + ms;
+    while (!ready() && performance.now() < end) await delay(120);
+    assert.ok(ready(), "等待真实运行事件入库超时");
+  };
+  await wait(() => ids.size > 0, 8000);
+  // 先让进程空闲，再由另一个真实进程产生事件，覆盖没有本进程唤醒信号的情况。
+  const hook = spawn(process.execPath, [join(bundle, "hooks.mjs")], { env, stdio: ["pipe", "ignore", "pipe"] });
+  const finished = once(hook, "exit");
+  hook.stderr.resume();
+  hook.stdin.end(JSON.stringify({ hook_event_name: "Stop", session_id: "persistent-session", cwd: f.path }));
+  assert.equal((await finished)[0], 0);
+  const event = (await writer.read()).events.find(
+    (e) => e.event_name === "hook.finished" && e.attributes.event === "Stop",
+  );
+  assert.ok(event);
+  await wait(() => ids.has(event.event_id), 45_000);
+});

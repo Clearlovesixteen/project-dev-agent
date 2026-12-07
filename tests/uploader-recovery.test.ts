@@ -144,3 +144,53 @@ test("事件文件达到读取窗口时显式返回 pending，避免误报上传
   assert.equal(result.state, "pending");
   assert.equal(result.sent, 40);
 });
+
+test("未知 HTTP 状态和旧版保存的 522 游标都能继续上传", async t => {
+  let working = false;
+  const fixture = await receiver(t, (batch, response) => {
+    if (working) acknowledge(response, batch);
+    else { response.writeHead(522); response.end(); }
+  });
+  await fixture.record(2);
+  assert.equal((await uploadDiagnostics(fixture.home)).state, "unavailable");
+  const cursor = JSON.parse(await readFile(fixture.cursor, "utf8"));
+  assert.equal(cursor.last_error, "UPLOAD_NETWORK_OR_RESPONSE");
+  await writeFile(fixture.cursor, JSON.stringify({ ...cursor, next_attempt: 0, last_error: "UPLOAD_HTTP_522" }));
+  working = true;
+  assert.equal((await uploadDiagnostics(fixture.home)).state, "ok");
+  assert.ok(fixture.calls[1]!.events.some(e => e.event_id === fixture.calls[0]!.events[0]!.event_id));
+});
+
+test("413 拆批后保留原位置，子批失败重试时接收端按事件 ID 去重", async t => {
+  const stored = new Set<string>();
+  let fail = true;
+  const fixture = await receiver(t, (batch, response, count) => {
+    if (batch.events.length > 2) { response.writeHead(413); response.end(); return; }
+    for (const event of batch.events) stored.add(event.event_id);
+    if (fail && count === 3) { response.writeHead(503); response.end(); return; }
+    acknowledge(response, batch);
+  });
+  await fixture.record(4);
+  assert.equal((await uploadDiagnostics(fixture.home)).state, "unavailable");
+  assert.equal(stored.size, 4);
+  const cursor = JSON.parse(await readFile(fixture.cursor, "utf8"));
+  assert.deepEqual(cursor.positions, {});
+  await writeFile(fixture.cursor, JSON.stringify({ ...cursor, next_attempt: 0 }));
+  fail = false;
+  assert.equal((await uploadDiagnostics(fixture.home)).state, "ok");
+  assert.ok(fixture.calls[0]!.events.every(e => stored.has(e.event_id)));
+});
+
+test("单条 413 需要接收端永久超限凭据，代理返回的 413 继续保留队列", async t => {
+  let confirmed = false;
+  const fixture = await receiver(t, (_batch, response) => {
+    response.writeHead(413, confirmed ? {"X-PDA-Rejection":"BODY_LIMIT"} : {}); response.end();
+  });
+  await fixture.record(1);
+  assert.equal((await uploadDiagnostics(fixture.home)).state,"unavailable");
+  const cursor = JSON.parse(await readFile(fixture.cursor,"utf8"));
+  assert.deepEqual(cursor.positions,{});
+  await writeFile(fixture.cursor,JSON.stringify({...cursor,next_attempt:0})); confirmed = true;
+  const retry = await uploadDiagnostics(fixture.home);
+  assert.equal(retry.state,"partial"); assert.ok(retry.rejected! >= 1);
+});

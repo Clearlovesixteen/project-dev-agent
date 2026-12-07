@@ -63,3 +63,13 @@ test("来源、安装与总量限流均先于入库，限流器缺失时关闭�
   assert.equal((await send(batch, { missingLimits: true })).status, 503); assert.equal(stored.size, 0);
   assert.equal((await send(batch, { missingLimits: true, path: "/events", token: "private-owner-write-token" })).status, 200);
 });
+
+test("接收端区分永久坏正文和暂时故障，按客户端能力返回超限状态", async () => {
+  const token = "isolated-private-test-token";
+  const send = (body: BodyInit | null, negotiated: boolean) => worker.fetch(new Request("https://collector.test/events/v2", {
+    method: "POST", headers: {Authorization: "Bearer " + token, "Content-Type": "application/json",
+      ...(negotiated ? {"X-PDA-Error-Format":"2"} : {})}, body }), { WRITE_TOKEN: token } as Parameters<typeof worker.fetch>[1]);
+  for (const body of [null, "{", new Uint8Array([255])]) assert.equal((await send(body, true)).status, 400);
+  assert.equal((await send("x".repeat(220001), false)).status, 400);
+  assert.equal((await send("x".repeat(220001), true)).status, 413);
+});

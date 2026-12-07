@@ -11,17 +11,21 @@ const encoder = new TextEncoder();
 const hash = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text))), byte => byte.toString(16).padStart(2, "0")).join("");
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status,
   headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    ...(status === 413 ? { "X-PDA-Rejection": "BODY_LIMIT" } : {}),
     ...(status === 429 ? { "Retry-After": "60" } : {}) } });
 
+/** 只标记永久无效的输入；读取流、限流服务和数据库的临时故障仍允许重试。 */
+class InvalidBody extends Error {}
 async function body(request: Request) {
-  if (!request.body) throw new Error("EMPTY_BODY");
+  if (!request.body) throw new InvalidBody("INVALID_BATCH");
   const reader = request.body.getReader(), chunks: Uint8Array[] = []; let bytes = 0;
   try {
     for (;;) { const part = await reader.read(); if (part.done) break;
-      bytes += part.value.length; if (bytes > 220_000) throw new Error("BODY_LIMIT"); chunks.push(part.value); }
+      bytes += part.value.length; if (bytes > 220_000) throw new InvalidBody("BODY_LIMIT"); chunks.push(part.value); }
     const result = new Uint8Array(bytes); let offset = 0;
     for (const part of chunks) { result.set(part, offset); offset += part.length; }
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(result));
+    try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(result)); }
+    catch { throw new InvalidBody("INVALID_BATCH"); }
   } finally { await reader.cancel().catch(() => {}); }
 }
 
@@ -71,7 +75,13 @@ export default {
       // D1 batch 原子提交；(install_id,event_id) 去重处理确认丢失后的重试。
       await storeEvents(batch.events, env, now, publicIngest);
       return json({ batch_id: batch.batch_id, acknowledged: batch.events.length });
-    } catch { return json({ code: "COLLECTOR_UNAVAILABLE" }, 503); }
+    } catch (error) {
+      if (error instanceof InvalidBody) {
+        const split = error.message === "BODY_LIMIT" && request.headers.get("X-PDA-Error-Format") === "2";
+        return json({ code: error.message }, split ? 413 : 400);
+      }
+      return json({ code: "COLLECTOR_UNAVAILABLE" }, 503);
+    }
   },
   async scheduled(_event: unknown, env: Environment) {
     await env.DIAGNOSTICS_DB.prepare("DELETE FROM events WHERE received_at < ?").bind(new Date(Date.now() - 30 * 86_400_000).toISOString()).run();

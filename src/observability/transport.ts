@@ -60,7 +60,7 @@ export async function diagnosticProxy(endpoint: string, signal: AbortSignal, opt
 }
 
 export class DiagnosticHttpError extends Error {
-  constructor(readonly status: number) { super(`UPLOAD_HTTP_${status}`); }
+  constructor(readonly status: number, readonly confirmedSizeLimit = false, readonly retryAfterMs = 0) { super(`UPLOAD_HTTP_${status}`); }
 }
 
 type UploadStage = "connect" | "response" | "ack";
@@ -77,7 +77,9 @@ export class DiagnosticTimeoutError extends Error {
 async function acknowledgement(response: Response, profile: 1 | 2) {
   if (!response.ok) {
     await response.body?.getReader().cancel().catch(() => {});
-    throw new DiagnosticHttpError(response.status);
+    const seconds = response.headers.get("Retry-After");
+    const retryAfter = seconds && /^\d{1,6}$/.test(seconds) ? Math.min(3_600_000, Number(seconds) * 1000) : 0;
+    throw new DiagnosticHttpError(response.status, response.headers.get("X-PDA-Rejection") === "BODY_LIMIT", retryAfter);
   }
   if (!response.body) throw new Error("UPLOAD_RESPONSE_INVALID");
   const reader = response.body.getReader(), chunks: Uint8Array[] = []; let bytes = 0;
@@ -124,7 +126,7 @@ export class DiagnosticTransport {
         },
       }));
       const response = await fetch(input.endpoint, { method: "POST", redirect: "error", signal: input.signal,
-        dispatcher, headers: { "Content-Type": "application/json", Authorization: `Bearer ${input.token}` }, body: input.body });
+        dispatcher, headers: { "Content-Type": "application/json", "X-PDA-Error-Format": "2", Authorization: `Bearer ${input.token}` }, body: input.body });
       stage = "ack";
       return await acknowledgement(response, input.profile ?? 1);
     } catch (error) {

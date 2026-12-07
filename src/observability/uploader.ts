@@ -5,10 +5,10 @@ import { hasCode } from "../storage/project-files.js";
 import { DiagnosticWriter } from "./writer.js";
 import { DiagnosticHttpError, DiagnosticTimeoutError, DiagnosticTransport } from "./transport.js";
 import { uploadQueue, type UploadPage } from "./upload-queue.js";
-import { assertAcknowledgementV2, hasDiagnosticDetail, legacyDiagnosticProjection, type BatchAcknowledgementV2 } from "./batch.js";
+import { sendPage, type UploadDestination } from "./send-page.js";
 import { saveUploadReceipt } from "./upload-receipts.js";
 import { bestEffort } from "../runtime/best-effort.js";
-import { UploadCursor, type UploadCursorValue, type UploadFailureReason } from "./upload-state.js";
+import { UploadCursor, UploadFailureReason, type UploadCursorValue } from "./upload-state.js";
 
 const CURSOR = "project-dev-agent/telemetry/upload.json";
 
@@ -51,6 +51,7 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
     let failures = sameEpoch ? prior.failures : 0;
     const save = async (value: UploadCursorValue) => {
       const next = JSON.stringify(value);
+      if (previous === next) return;
       if (previous !== undefined) await files.replace(CURSOR, next, previous); else await files.create(CURSOR, next);
       previous = next;
     };
@@ -62,7 +63,7 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
     const unchanged = async () => {
       const current = (await settings.read())?.diagnostics;
       if (!current) return false;
-      return current.local && current.upload && current.upload_epoch === diagnostics.upload_epoch;
+      return current.local && current.upload && current.upload_epoch === diagnostics.upload_epoch && current.endpoint === diagnostics.endpoint && current.write_token === diagnostics.write_token;
     };
     for (const [pageIndex, page] of queue.pages.entries()) {
       if (!await unchanged()) return { state: "configuration_changed", sent };
@@ -73,31 +74,9 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
       const batchId = createHash("sha256").update(JSON.stringify(batch)).digest("hex");
       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), remaining);
       try {
-        let accepted = 0, pageOmitted = 0, pageRejected: BatchAcknowledgementV2["rejected"] = [];
-        const detailed = batch.filter(hasDiagnosticDetail).length;
-        const sendLegacy = async () => {
-          controller.signal.throwIfAborted();
-          if (!await unchanged()) throw new Error("UPLOAD_CONFIGURATION_CHANGED");
-          const events = batch.map(legacyDiagnosticProjection), projectedId = createHash("sha256").update(JSON.stringify(events)).digest("hex");
-          const ack = await sender.send({ endpoint: diagnostics.endpoint!, token: diagnostics.write_token!, signal: controller.signal,
-            body: JSON.stringify({ schema_version: 1, batch_id: projectedId, events }) });
-          if (!("acknowledged" in ack) || ack.batch_id !== projectedId || ack.acknowledged !== events.length) throw new Error("UPLOAD_ACK_MISMATCH");
-          accepted = events.length; pageOmitted = detailed;
-        };
-        if (batch.length && detailed && !legacyOnly) {
-          const endpoint = new URL(diagnostics.endpoint); endpoint.pathname = endpoint.pathname.replace(/\/$/, "") + "/v2";
-          try {
-            const ack = await sender.send({ endpoint: endpoint.href, token: diagnostics.write_token, signal: controller.signal, profile: 2,
-              body: JSON.stringify({ schema_version: 2, batch_id: batchId, install_id: batch[0]!.install_id, events: batch }) });
-            if (!("schema_version" in ack)) throw new Error("UPLOAD_ACK_MISMATCH");
-            assertAcknowledgementV2(ack, batchId, batch.length);
-            accepted = ack.accepted_indexes.length; pageRejected = ack.rejected;
-          } catch (error) {
-            // 仅独立v2路径明确不存在时降级一次；400/认证/限流/数据库失败绝不能被当成坏数据跳过。
-            if (!(error instanceof DiagnosticHttpError) || ![404, 405].includes(error.status)) throw error;
-            legacyOnly = true; await sendLegacy();
-          }
-        } else if (batch.length) await sendLegacy();
+        const destination: UploadDestination = { endpoint: diagnostics.endpoint, token: diagnostics.write_token, signal: controller.signal, unchanged, legacyOnly };
+        const { accepted, omitted: pageOmitted, rejected: pageRejected } = await sendPage(sender, destination, batch);
+        legacyOnly = destination.legacyOnly;
         sent += accepted;
         if (!await unchanged()) return { state: "configuration_changed", sent };
         if (pageRejected.length || page.discarded.length || pageOmitted) {
@@ -112,13 +91,13 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
         {
           failures = Math.min(10, failures + 1);
           const reason: UploadFailureReason = error instanceof DiagnosticHttpError && error.status >= 400 && error.status <= 599
-            ? `UPLOAD_HTTP_${error.status}` as UploadFailureReason
+            ? (UploadFailureReason.safeParse(`UPLOAD_HTTP_${error.status}`).data ?? "UPLOAD_NETWORK_OR_RESPONSE")
             : error instanceof DiagnosticTimeoutError ? error.code
             : error instanceof Error && error.name === "AbortError" ? "UPLOAD_TIMEOUT_RESPONSE"
             : error instanceof Error && ["UPLOAD_ACK_MISMATCH", "UPLOAD_RESPONSE_LIMIT", "UPLOAD_RESPONSE_INVALID", "UPLOAD_PROXY_INVALID"].includes(error.message)
             ? error.message as UploadFailureReason : "UPLOAD_NETWORK_OR_RESPONSE";
           await save({ epoch: diagnostics.upload_epoch, positions, failures,
-            next_attempt: Date.now() + Math.min(3_600_000, 30_000 * 2 ** (failures - 1)),
+            next_attempt: Date.now() + Math.max(error instanceof DiagnosticHttpError ? error.retryAfterMs : 0, Math.min(3_600_000, 30_000 * 2 ** (failures - 1))),
             last_error: reason, last_failed_at: new Date().toISOString() });
         }
         const writer = new DiagnosticWriter(settings.home, configuration);
