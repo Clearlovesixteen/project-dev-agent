@@ -37,7 +37,7 @@ export async function provideContext(files: ProjectFiles, input: unknown) {
   const request = ContextInput.parse(input);
   // 本地结构和共享知识独立降级，查询不创建共享知识库。
   let project_knowledge: Awaited<ReturnType<typeof readProjectKnowledge>> | undefined;
-  try { project_knowledge = await readProjectKnowledge(await bindWorktree(files.root)); }
+  try { project_knowledge = await readProjectKnowledge(await bindWorktree(files.root), request.model_id ? { modelId: request.model_id, relationDepth: request.relation_depth } : {}); }
   catch (error) { project_knowledge = { state: "unavailable", snapshot_count: 0, message: error instanceof Error ? error.message : String(error) }; }
   if (project_knowledge?.selected_models?.length) {
     const { config } = await loadConfig(files);

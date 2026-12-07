@@ -22,6 +22,15 @@ const snapshot = (id: string, model_id: string, paths: Array<[string, string]>, 
   },
 });
 
+
+test("不可读证据只影响所属模块及共享依赖，未知缺口和全局配置仍保守处理", () => {
+  const order = snapshot("one", "order", [["order.ts", "A"]]);
+  const stock = snapshot("two", "stock", [["stock.ts", "B"]]);
+  const broken = (path: string) => ({ path, kind: "unreadable" as const, sha256: null, bytes: 0, status: [] });
+  const evaluate = (entries: SourceStamp["entries"]) => Object.fromEntries(resolveKnowledgeView({ snapshots: [order, stock], source_stamp: stamp(entries, false) }).modules.map(m => [m.model_id, m.state]));
+  assert.deepEqual(evaluate([source("order.ts", "A"), broken("stock.ts")]), { order: "matched", stock: "partial" });
+  assert.deepEqual(evaluate([source("order.ts", "A"), source("stock.ts", "B"), broken("package.json")]), { order: "partial", stock: "partial" });
+});
 test("旧快照默认是 candidate，verified 必须携带完整复核凭据", () => {
   assert.equal(modelTrust(undefined).state, "candidate");
   assert.equal(ModelTrustSchema.safeParse({ state: "verified" }).success, false);

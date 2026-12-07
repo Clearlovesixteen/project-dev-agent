@@ -82,7 +82,7 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
     const bytes = Buffer.byteLength(JSON.stringify(result)); if (fileBytes + bytes > 40_000) break;
     fileResults.push(result); fileBytes += bytes;
   }
-  const worktree = await readWorktreeModels(files, knowledge);
+  const worktree = await readWorktreeModels(files, knowledge, request.model_id);
   const eligibleModels = worktree.models.filter(model => modelVisible(model, config));
   const reviewCandidates = worktree.reviewCandidates.filter(model => {
     if (!modelVisible(model, config)) return false;

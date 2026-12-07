@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { AppError } from "../domain/error.js";
 import { CurrentObjectIndexSchema, ObjectEnvelopeSchema, OperationRecordSchema, SnapshotPointerSchema, TransactionRecordSchema, type CurrentObjectIndex, type ObjectEnvelope, type OperationRecord, type SnapshotPointer, type TransactionRecord } from "./contracts.js";
+import { modelObjectIndex } from "./model-object-index.js";
 import { RepositoryFiles } from "./repository-files.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -194,6 +195,7 @@ export class ProjectKnowledgeRepository {
         updated_at: new Date().toISOString(),
       });
       await this.files.writeCurrentObjectIndex(index);
+      await modelObjectIndex(this, pointer, ids, true);
     } catch {
       // CURRENT 已提交时索引只影响读取速度。下一次读取会校验索引并回退链路。
     }

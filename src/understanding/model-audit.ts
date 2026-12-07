@@ -9,8 +9,18 @@ const ref = ({ model, rule }: RuleEntry) => ({ model_id: model.id, model_revisio
   basis: rule.basis, source_ids: rule.source_ids, details_request: { model_id: model.id, model_revision: model.revision, rule_ids: [rule.id] } });
 const conditions = (rule: RuleV2) => JSON.stringify([rule.responsibility,
   [...new Set(rule.conditions.map(normalizeTerm))].sort(), [...new Set(rule.exceptions.map(normalizeTerm))].sort()]);
-const overlapping = (a: SavedModel, b: SavedModel) => a.scope.some(path => b.scope.some(other => intersects(path, other)))
+export const overlapping = (a: Pick<SavedModel,"scope"|"related_paths">, b: Pick<SavedModel,"scope"|"related_paths">) => a.scope.some(path => b.scope.some(other => intersects(path, other)))
   || a.related_paths.some(path => b.related_paths.includes(path));
+
+const auditRuleKey = (rule: RuleV2) => rule.assertion ? JSON.stringify([normalizeTerm(rule.assertion.subject), normalizeTerm(rule.assertion.property), conditions(rule)])
+      : JSON.stringify(["text", normalizeTerm(rule.description), conditions(rule)]);
+
+/** 索引沿用实际审查的分组键，先缩小候选，再用已核验的当前模型判断是否冲突。 */
+export function auditKeys(model: SavedModel) {
+  const keys = model.entities.map(entity => "term/" + normalizeTerm(entity.name));
+  if (model.schema_version !== 1) for (const rule of model.rules) keys.push("rule/" + auditRuleKey(rule));
+  return [...new Set(keys.map(digest))];
+}
 
 /** 冲突与合并均是复核建议：结构化断言由 Agent 从依据中提炼，服务不能证明自然语言语义。 */
 export function auditModels(models: SavedModel[], selected: Set<string>) {
@@ -18,8 +28,7 @@ export function auditModels(models: SavedModel[], selected: Set<string>) {
   let withAssertion = 0, ruleCount = 0;
   for (const model of models) if (model.schema_version !== 1) for (const rule of model.rules) {
     ruleCount++; if (rule.assertion) withAssertion++;
-    const key = rule.assertion ? JSON.stringify([normalizeTerm(rule.assertion.subject), normalizeTerm(rule.assertion.property), conditions(rule)])
-      : JSON.stringify(["text", normalizeTerm(rule.description), conditions(rule)]);
+    const key = auditRuleKey(rule);
     const group = groups.get(key) ?? []; group.push({ model, rule }); groups.set(key, group);
   }
   const findings: { id: string; kind: string; refs: ReturnType<typeof ref>[]; summary: string; canonical?: ReturnType<typeof ref> }[] = [];

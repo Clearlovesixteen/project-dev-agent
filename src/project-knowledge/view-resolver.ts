@@ -83,7 +83,13 @@ export function resolveKnowledgeView(input: { source_stamp: SourceStamp; snapsho
   const modules: ViewModule[] = [];
   const selected_snapshot_ids: string[] = [];
   const unresolved: string[] = [];
+  const unreadable = new Set(source_stamp.entries.filter(entry => entry.kind === "unreadable").map(entry => entry.path));
+  const localized = unreadable.size > 0 && unreadable.size === source_stamp.coverage.unreadable
+    && !source_stamp.configuration.some(entry => unreadable.has(entry.path));
   for (const [model_id, values] of [...byModel.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    // 未归属的覆盖缺口与全局配置影响所有模块；已定位错误只影响持有该证据的谱系。
+    const complete = source_stamp.coverage.complete || localized && values.every(({ value }) =>
+      [...value.source_fingerprints, ...value.dependency_fingerprints, ...value.configuration_fingerprints].every(item => !unreadable.has(item.path)));
     const parents = new Map(values.map(item => [item.id, item.value.parent_snapshot_ids]));
     const superseded = new Set(values.flatMap(item => item.value.parent_snapshot_ids));
     const heads = values.filter(item => !superseded.has(item.id));
@@ -104,8 +110,8 @@ export function resolveKnowledgeView(input: { source_stamp: SourceStamp; snapsho
     const exact = evaluated.filter((candidate) => candidate.reasons.length === 0);
     let state: ViewModule["state"], selected: string | undefined, reasons: string[];
     if (exact.length === 1) {
-      state = source_stamp.coverage.complete ? "matched" : "partial";
-      selected = exact[0]!.id; reasons = source_stamp.coverage.complete ? [] : ["source_coverage_incomplete"];
+      state = complete ? "matched" : "partial";
+      selected = exact[0]!.id; reasons = complete ? [] : ["source_coverage_incomplete"];
     } else if (exact.length > 1) {
       // 文件更多不能证明理解更准确。只有显式父链可以替代已复核的祖先快照，
       // 中间修订源码不匹配时也要沿父链继续检查。
@@ -119,14 +125,14 @@ export function resolveKnowledgeView(input: { source_stamp: SourceStamp; snapsho
       }
       const undominated = exact.filter(candidate => !ancestors.has(candidate.id));
       if (undominated.length === 1) {
-        state = source_stamp.coverage.complete ? "matched" : "partial"; selected = undominated[0]!.id;
-        reasons = source_stamp.coverage.complete ? [] : ["source_coverage_incomplete"];
+        state = complete ? "matched" : "partial"; selected = undominated[0]!.id;
+        reasons = complete ? [] : ["source_coverage_incomplete"];
       } else {
-        state = source_stamp.coverage.complete ? "ambiguous" : "partial";
-        reasons = [source_stamp.coverage.complete ? "multiple_exact_snapshots" : "source_coverage_incomplete"];
+        state = complete ? "ambiguous" : "partial";
+        reasons = [complete ? "multiple_exact_snapshots" : "source_coverage_incomplete"];
       }
     } else {
-      state = source_stamp.coverage.complete ? (heads.length === 1 ? "needs_review" : "ambiguous") : "partial";
+      state = complete ? (heads.length === 1 ? "needs_review" : "ambiguous") : "partial";
       reasons = [...new Set(evaluated.flatMap((candidate) => candidate.reasons).slice(0, 20))];
       if (!reasons.length) reasons = ["no_matching_snapshot"];
     }

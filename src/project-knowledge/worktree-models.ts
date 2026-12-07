@@ -13,8 +13,16 @@ import { readProjectKnowledge, type ProjectKnowledgeStatus } from "./service.js"
  * 以经当前源码核验的共享快照替代本地副本。歧义和覆盖不足的模块禁止回退；
  * 只有唯一旧快照需要复核时，才保留本地记录作为逐条核对的候选。
  */
-export async function readWorktreeModels(files: ProjectFiles, knowledge?: ProjectKnowledgeStatus) {
-  const local = await models(files);
+export async function readWorktreeModels(files: ProjectFiles, knowledge?: ProjectKnowledgeStatus, modelId?: string) {
+  const indexed = knowledge?.transaction_id !== undefined;
+  const local = await models(files, indexed ? modelId : undefined);
+  if (modelId && indexed) {
+    const related = new Set(knowledge?.modules?.map(module => module.model_id));
+    for (const model of local) if (model.schema_version !== 1)
+      for (const link of model.relations) if (link.target_model_id) related.add(link.target_model_id);
+    related.delete(modelId);
+    for (const id of related) local.push(...await models(files, id));
+  }
   // 共享视图未完成核验时，所有本地模型都只能作为复核候选。
   // 这里不能让旧工作树记录穿过 generation 链路，否则新分支会继续使用旧业务结论。
   if (knowledge?.state === "unverified" || knowledge?.state === "unavailable"

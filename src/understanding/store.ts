@@ -41,9 +41,10 @@ export async function readIndexedModel(files: ProjectFiles, entry: z.infer<typeo
   if (model.project !== files.root || model.id !== entry.id || model.revision !== entry.revision) throw new AppError("PROJECT_MODEL_MISMATCH", "模型身份信息不匹配");
   return model;
 }
-export async function models(files: ProjectFiles): Promise<SavedModel[]> {
+export async function models(files: ProjectFiles, modelId?: string): Promise<SavedModel[]> {
   const result: SavedModel[] = [];
   for (const entry of await modelIndex(files)) {
+    if (modelId && entry.id !== modelId) continue;
     result.push(await readIndexedModel(files, entry));
   }
   return result;

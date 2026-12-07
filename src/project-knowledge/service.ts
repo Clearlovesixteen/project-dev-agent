@@ -1,3 +1,4 @@
+import { auditPeers, modelObjectIndex } from "./model-object-index.js";
 import { createHash } from "node:crypto";
 import { loadConfig, type ProjectConfig } from "../knowledge/config.js";
 import { ProjectFiles } from "../storage/project-files.js";
@@ -65,7 +66,7 @@ export async function readProjectKnowledgeLight(binding: WorktreeBinding): Promi
 }
 
 /** 读取项目共享知识的当前视图；普通查询只读，不会创建项目库或改写快照。 */
-export async function readProjectKnowledge(binding: WorktreeBinding, options: { reviewedSnapshots?: Map<string, ModuleSnapshot>; applyReceipts?: ProjectKnowledgeApplyReceipt[]; focusRules?: Set<string>; evidence?: { stamp?: SourceStamp; config?: ProjectConfig } } = {}): Promise<ProjectKnowledgeStatus> {
+export async function readProjectKnowledge(binding: WorktreeBinding, options: { modelId?: string; relationDepth?: number; reviewedSnapshots?: Map<string, ModuleSnapshot>; applyReceipts?: ProjectKnowledgeApplyReceipt[]; focusRules?: Set<string>; evidence?: { stamp?: SourceStamp; config?: ProjectConfig } } = {}): Promise<ProjectKnowledgeStatus> {
   let repository: ProjectKnowledgeRepository | undefined;
   let identity: ProjectIdentity | undefined;
   let pointer: SnapshotPointer | undefined;
@@ -78,7 +79,26 @@ export async function readProjectKnowledge(binding: WorktreeBinding, options: { 
     if (!identity) throw new AppError("PROJECT_KNOWLEDGE_IDENTITY_MISSING", "项目知识库缺少身份记录");
     if (!pointer) return { state: "empty", project_id: identity.project_id, snapshot_count: 0 };
     const objectIds = await opened.currentObjectIds(pointer);
-    const objects = await Promise.all(objectIds.map((id) => opened.readObject(id)));
+    const owners = options.modelId && !options.applyReceipts ? await modelObjectIndex(opened, pointer, objectIds) : undefined;
+    const objects: ObjectEnvelope[] = [];
+    const append = async (ids: string[]) => {
+      for (let start = 0; start < ids.length; start += 8)
+        objects.push(...await Promise.all(ids.slice(start, start + 8).map(id => opened.readObject(id))));
+    };
+    if (owners && options.modelId) {
+      // 从不可变映射沿双向关系按请求深度定位，保留反向消费方的影响图。规则仍按当前源码复核。
+      const selected = new Set([options.modelId]);
+      for (let level = 0; level < (options.relationDepth ?? 0); level++) {
+        const previous = new Set(selected);
+        for (const [, {model, targets}] of owners) {
+          if (!model) continue;
+          if (previous.has(model)) for (const target of targets) selected.add(target);
+          if (targets.some(target => previous.has(target))) selected.add(model);
+        }
+      }
+      if (options.relationDepth) for (const peer of auditPeers(owners, options.modelId)) selected.add(peer);
+      await append(owners.filter(([, owner]) => owner.model !== null && selected.has(owner.model)).map(([id]) => id));
+    } else await append(objectIds);
     // 验收时同时取得这一次 CURRENT 中的回执，避免复核模型和回执读取不同事务。
     if (options.applyReceipts) for (const object of objects) {
       if (object.object_type !== "receipt") continue;
@@ -108,12 +128,14 @@ export async function readProjectKnowledge(binding: WorktreeBinding, options: { 
     // 写前核对使用同一次查询取得的完整指纹，展示给会话的复核原因可以截断。
     if (config && options.evidence) Object.assign(options.evidence, { stamp: source_stamp, config });
     const reviews = config ? ruleReviews(snapshots, view.modules, source_stamp, config, options.focusRules) : undefined;
+    if ((await opened.current())?.transaction_id !== pointer.transaction_id)
+      throw new AppError("VIEW_CHANGED", "查询期间项目知识库事务已变更");
     return { state, ...(reviews?.items.length ? { rule_reviews: reviews } : {}), project_id: identity.project_id, transaction_id: pointer.transaction_id, snapshot_count: objectIds.length,
       source_stamp_id: source_stamp.stamp_id, view_token: view.view_token, modules: view.modules, selected_models, unresolved: view.unresolved, coverage: source_stamp.coverage };
   } catch (error) {
     const common = { ...(identity?.project_id ? { project_id: identity.project_id } : {}), ...(pointer?.transaction_id ? { transaction_id: pointer.transaction_id } : {}), snapshot_count: pointer?.object_ids.length ?? 0 };
     if (error instanceof AppError && error.code === "VIEW_CHANGED") return {
-      state: "needs_review", ...common, message: "读取期间工作树发生变化，请在下一次查询重新核验",
+      state: "needs_review", ...common, message: "读取期间工作树或知识库事务发生变化，请在下一次查询重新核验",
     };
     return { state: "unavailable", ...common, message: error instanceof Error ? error.message : String(error) };
   }
