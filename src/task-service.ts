@@ -458,6 +458,7 @@ export class TaskService {
       // 所有普通任务都先走需求组解析。没有显式关联时由服务按唯一来源指纹
       // 自动关联，来源不唯一则创建新组或明确报歧义，不能依赖调用方是否传 role。
       const group = !recovery ? await this.groups.resolve({
+        opening: { task_id: taskId, role: request.requirement_role ?? "full" },
         requirement: request.requirement,
         sources: requirementSources,
         acceptance: request.acceptance_criteria,
@@ -468,78 +469,79 @@ export class TaskService {
         ...(request.parent_task_id ? { parent_task_id: request.parent_task_id } : {}),
         ...(request.continuation_of_task_id ? { continuation_of_task_id: request.continuation_of_task_id } : {}),
       }) : undefined;
-      const task = TaskSchema.parse({
-        schema_version: 1,
-        id: taskId,
-        revision: 0,
-        repo_identity: current.repo_identity,
-        worktree_path: current.root,
-        baseline_head: current.head,
-        baseline_branch: current.branch,
-        workspace_baseline: workspaceBaseline,
-        phase: "active",
-        requirement: request.requirement,
-        ...(group ? { requirement_group_id: group.group_id, requirement_role: request.requirement_role ?? "full",
-          requirement_group_relationship: group.relationship,
-          requirement_fingerprint: group.requirement_fingerprint, parallel_state: group.scope_state,
-          ...(request.parent_task_id ? { parent_task_id: request.parent_task_id } : {}),
-          ...(request.continuation_of_task_id ? { continuation_of_task_id: request.continuation_of_task_id } : {}),
-          ...(group.related_task_ids.length ? { related_task_ids: group.related_task_ids } : {}),
-        } : {}),
-        ...(spec ? { spec_input: spec } : {}),
-        ...(interaction ? { owner: interactionOwner(interaction) } : {}),
-        ...(operationKey ? { operation_key: operationKey } : {}),
-        ...(operationFingerprint ? { operation_fingerprint: operationFingerprint } : {}),
-        ...(request.evaluation ? { evaluation: request.evaluation } : {}),
-        implementation_baseline: await captureImplementationBaseline(current),
-        development_policy: 1,
-        requirement_sources: requirementSources,
-        ...(request.business_assessment
-          ? { business_assessment: request.business_assessment }
-          : {}),
-        ...(request.business_model_policy ? { business_model_policy: request.business_model_policy } : {}),
-        scope_paths: recovery ? recovery.conflicts.map(item => item.path) : request.scope_paths ?? [],
-        feedback_policy: 1,
-        ...(request.feedback_review
-          ? { feedback_review: request.feedback_review }
-          : !feedback.items.length
-          ? { feedback_review: { version: feedback.version, decisions: [] } }
-          : {}),
-        implementation_policy: 1,
-        validation_policy: 1,
-        validation_plans: request.validation_plan
-          ? [
-              await recordValidationPlan(
-                current,
-                request.validation_plan,
-                request.acceptance_criteria,
-              ),
-            ]
-          : [],
-        implementation_bases: request.implementation_basis
-          ? [
-              await recordImplementationBasis(
-                current,
-                current.head,
-                request.implementation_basis,
-                request.acceptance_criteria.map((item) => item.id),
-                workspaceBaseline,
-              ),
-            ]
-          : [],
-        acceptance_criteria: request.acceptance_criteria,
-        change_items: recovery ? recovery.conflicts.map((item, index) => ({ id: `merge-${index + 1}`, target_path: item.path, action: "modify",
-          requirement: request.requirement, rationale: recovery.source ? `按用户指定来源 ${recovery.source.reference} 解决当前合并冲突` : "核对原合并双方后，仅修复当前冲突文件",
-          sources: [{ kind: "code", reference: item.path }] })) : [],
-        created_at: now,
-        updated_at: now,
-      });
       let saved: Task;
       try {
+        const task = TaskSchema.parse({
+          schema_version: 1,
+          id: taskId,
+          revision: 0,
+          repo_identity: current.repo_identity,
+          worktree_path: current.root,
+          baseline_head: current.head,
+          baseline_branch: current.branch,
+          workspace_baseline: workspaceBaseline,
+          phase: "active",
+          requirement: request.requirement,
+          ...(group ? { requirement_group_id: group.group_id, requirement_role: request.requirement_role ?? "full",
+            requirement_group_relationship: group.relationship,
+            requirement_fingerprint: group.requirement_fingerprint, parallel_state: group.scope_state,
+            ...(request.parent_task_id ? { parent_task_id: request.parent_task_id } : {}),
+            ...(request.continuation_of_task_id ? { continuation_of_task_id: request.continuation_of_task_id } : {}),
+            ...(group.related_task_ids.length ? { related_task_ids: group.related_task_ids } : {}),
+          } : {}),
+          ...(spec ? { spec_input: spec } : {}),
+          ...(interaction ? { owner: interactionOwner(interaction) } : {}),
+          ...(operationKey ? { operation_key: operationKey } : {}),
+          ...(operationFingerprint ? { operation_fingerprint: operationFingerprint } : {}),
+          ...(request.evaluation ? { evaluation: request.evaluation } : {}),
+          implementation_baseline: await captureImplementationBaseline(current),
+          development_policy: 1,
+          requirement_sources: requirementSources,
+          ...(request.business_assessment
+            ? { business_assessment: request.business_assessment }
+            : {}),
+          ...(request.business_model_policy ? { business_model_policy: request.business_model_policy } : {}),
+          scope_paths: recovery ? recovery.conflicts.map(item => item.path) : request.scope_paths ?? [],
+          feedback_policy: 1,
+          ...(request.feedback_review
+            ? { feedback_review: request.feedback_review }
+            : !feedback.items.length
+            ? { feedback_review: { version: feedback.version, decisions: [] } }
+            : {}),
+          implementation_policy: 1,
+          validation_policy: 1,
+          validation_plans: request.validation_plan
+            ? [
+                await recordValidationPlan(
+                  current,
+                  request.validation_plan,
+                  request.acceptance_criteria,
+                ),
+              ]
+            : [],
+          implementation_bases: request.implementation_basis
+            ? [
+                await recordImplementationBasis(
+                  current,
+                  current.head,
+                  request.implementation_basis,
+                  request.acceptance_criteria.map((item) => item.id),
+                  workspaceBaseline,
+                ),
+              ]
+            : [],
+          acceptance_criteria: request.acceptance_criteria,
+          change_items: recovery ? recovery.conflicts.map((item, index) => ({ id: `merge-${index + 1}`, target_path: item.path, action: "modify",
+            requirement: request.requirement, rationale: recovery.source ? `按用户指定来源 ${recovery.source.reference} 解决当前合并冲突` : "核对原合并双方后，仅修复当前冲突文件",
+            sources: [{ kind: "code", reference: item.path }] })) : [],
+          created_at: now,
+          updated_at: now,
+        });
         saved = await this.store.create(task);
+        if (group && saved.id !== taskId) await this.groups.cancelOpening(group.group_id, taskId);
       } catch (error) {
         // 先解析需求组再写本地任务时，互斥失败不能留下没有子任务的“幽灵组”。
-        if (group?.link === "new") await this.groups.discardIfEmpty(group.group_id).catch(() => {});
+        if (group) await this.groups.cancelOpening(group.group_id, taskId).catch(() => {});
         throw error;
       }
       const diagnostics = [...coordinationDiagnostics, ...(group?.scope_state === "scope_overlap_review"
@@ -551,7 +553,7 @@ export class TaskService {
       diagnostics.push(...sync.diagnostics);
       return {
         outcome: "ok",
-        code: sync.task.id === task.id ? "TASK_OPENED" : "TASK_REUSED",
+        code: sync.task.id === taskId ? "TASK_OPENED" : "TASK_REUSED",
         data: sync.task,
         diagnostics,
       };

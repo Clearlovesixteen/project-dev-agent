@@ -8,40 +8,15 @@ import { IdSchema, RelativePathSchema, ReviewSnapshotSchema } from "../domain/co
 import { TaskSchema } from "../domain/task.js";
 import { RequirementSourceRecord } from "../quality/requirement-contracts.js";
 import { ProjectFiles, hasCode } from "../storage/project-files.js";
+import { archiveGroup, archiveMembers, historicalGroup, historicalMember } from "./group-history.js";
+import { documentedIdentity, reserveTask, reservationLive, releaseReservation } from "./group-reservations.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 
 type RequirementSourceRecord = z.infer<typeof RequirementSourceRecord>;
 
-/** 同一需求的实现切片；full 适用于没有拆分的普通任务。 */
-export const RequirementTaskKind = z.enum(["full", "ui", "api", "test", "integration", "review"]);
-export type RequirementTaskKind = z.infer<typeof RequirementTaskKind>;
-
+import { RequirementGroup, RequirementTaskKind, type ScopeEntry } from "../domain/requirement-group.js";
+export { RequirementGroup, RequirementTaskKind } from "../domain/requirement-group.js";
 const TaskPhase = z.enum(["active", "suspended", "closed", "aborted"]);
-const Scope = z.object({
-  task_id: IdSchema,
-  worktree_path: z.string().min(1).max(4_096),
-  branch: z.string().max(1_000).nullable(),
-  requirement_role: RequirementTaskKind,
-  scope_paths: z.array(RelativePathSchema).max(30),
-  phase: TaskPhase,
-  relationship: z.enum(["new_requirement", "same_requirement_child", "continuation"]),
-  updated_at: z.string().datetime({ offset: true }),
-}).strict();
-type ScopeEntry = z.infer<typeof Scope>;
-
-export const RequirementGroup = z.object({
-  schema_version: z.literal(1),
-  id: IdSchema,
-  repository_key: ReviewSnapshotSchema,
-  requirement_fingerprint: ReviewSnapshotSchema,
-  source_fingerprints: z.array(ReviewSnapshotSchema).max(100),
-  acceptance_fingerprint: ReviewSnapshotSchema,
-  created_at: z.string().datetime({ offset: true }),
-  updated_at: z.string().datetime({ offset: true }),
-  status: z.enum(["active", "integrated", "aborted"]),
-  tasks: z.array(Scope).max(100),
-}).strict();
-export type RequirementGroup = z.infer<typeof RequirementGroup>;
 
 const Registry = z.object({ schema_version: z.literal(1), repository_key: ReviewSnapshotSchema,
   groups: z.array(RequirementGroup).max(200) }).strict();
@@ -116,9 +91,18 @@ export class RequirementGroupStore {
   }
 
   private async write(files: ProjectFiles, raw: string | undefined, registry: Registry) {
+    // registry.json 始终是新旧进程共同的活跃写入口。历史先归档，绝不切走旧写端。
+    if (registry.groups.length > 150 || Buffer.byteLength(JSON.stringify(registry)) > 48_000) {
+      const hot: RequirementGroup[] = [];
+      for (const group of registry.groups) {
+        if (group.tasks.length && group.tasks.every(task => task.phase === "closed" || task.phase === "aborted")) await archiveGroup(files,this.base,group);
+        else hot.push(group);
+      }
+      registry.groups = hot;
+    }
     const text = JSON.stringify(Registry.parse(registry)) + "\n";
     if (raw === undefined) await files.create(this.registryPath(), text, 1_000_000);
-    else await files.replace(this.registryPath(), text, raw);
+    else await files.replace(this.registryPath(), text, raw, 1_000_000);
   }
 
   private normalize(value: string) { return value.trim().replace(/\s+/g, " "); }
@@ -199,6 +183,8 @@ export class RequirementGroupStore {
           }
           const phase = await this.localTaskPhase(entry);
           if (phase === "missing") {
+            if (await reservationLive(files,this.base,entry.task_id)) { tasks.push(entry); continue; }
+            await releaseReservation(files,this.base,entry.task_id,group.id);
             result.archived_task_ids.push(entry.task_id);
             groupChanged = true;
             continue;
@@ -255,6 +241,7 @@ export class RequirementGroupStore {
 
   /** 读取需求组并选择候选；没有唯一证据时创建新组，不把相似文案自动认领为同一需求。 */
   async resolve(input: {
+    opening?: { task_id: string; role: RequirementTaskKind };
     requirement: string;
     sources: RequirementSourceRecord[];
     acceptance: { id: string; description: string }[];
@@ -265,66 +252,73 @@ export class RequirementGroupStore {
     branch: string | null;
     scope_paths: string[];
   }): Promise<RequirementGroupResolution> {
-    const { requirement, sources, acceptance, requested_group_id, parent_task_id, continuation_of_task_id } = input;
-    const fingerprints = this.fingerprint(requirement, sources, acceptance);
-    // 同一个规格可能包含多个需求，只有规格来源、需求原文和验收指纹都相同才允许自动关联。
-    const sourceMatch = (item: RequirementGroup) => fingerprints.sourceFingerprints.length > 0
-      && item.status === "active" && item.tasks.some(task => task.phase === "active")
-      && item.requirement_fingerprint === fingerprints.requirement
-      && item.acceptance_fingerprint === fingerprints.acceptance
-      && JSON.stringify(item.source_fingerprints) === JSON.stringify(fingerprints.sourceFingerprints);
-    const { files, registry } = await this.read();
-    let group: RequirementGroup | undefined;
-    let link: RequirementGroupResolution["link"] = "new";
-    let relationship: RequirementGroupResolution["relationship"] = "new_requirement";
-    if (requested_group_id) {
-      group = registry.groups.find(item => item.id === requested_group_id);
-      if (!group) throw new AppError("REQUIREMENT_GROUP_NOT_FOUND", `需求组 ${requested_group_id} 不存在；先创建主任务或传入已有需求组 ID`);
-      if (group.status !== "active") throw new AppError("REQUIREMENT_GROUP_INACTIVE", `需求组 ${requested_group_id} 已处于 ${group.status} 状态，不能继续挂载新任务；请创建新需求组`);
-      link = "explicit"; relationship = continuation_of_task_id ? "continuation" : "same_requirement_child";
-    } else if (continuation_of_task_id || parent_task_id) {
-      const taskId = continuation_of_task_id ?? parent_task_id;
-      group = registry.groups.find(item => item.tasks.some(task => task.task_id === taskId));
-      if (!group) throw new AppError("REQUIREMENT_PARENT_NOT_FOUND", `找不到关联任务 ${taskId} 的需求组；不能猜测并行关系`);
-      if (group.status !== "active") throw new AppError("REQUIREMENT_GROUP_INACTIVE", `任务 ${taskId} 所属需求组已处于 ${group.status} 状态，不能继续挂载新任务`);
-      link = "explicit"; relationship = continuation_of_task_id ? "continuation" : "same_requirement_child";
-    } else {
-      const candidates = registry.groups.filter(sourceMatch);
-      if (candidates.length === 1) {
-        group = candidates[0]; link = "auto_source_match"; relationship = "same_requirement_child";
-      } else if (candidates.length > 1) {
-        // 多个需求共用一份规格时不自动选择，避免把 UI/API 任务串到错误版本。
-        throw new AppError("REQUIREMENT_GROUP_AMBIGUOUS", "发现多个可能的需求组；请使用 requirement_group_id 明确归属，插件不会按相似文案自动合并");
-      }
-    }
-    if (!group) {
-      group = RequirementGroup.parse({ schema_version: 1, id: `rg-${randomUUID()}`, repository_key: this.repositoryKey,
-        requirement_fingerprint: fingerprints.requirement, source_fingerprints: fingerprints.sourceFingerprints,
-        acceptance_fingerprint: fingerprints.acceptance, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), status: "active", tasks: [] });
-      // 创建组也要走同一把登记锁，避免两个 worktree 同时首次接入时互相覆盖 registry。
-      const release = await this.lock(files);
-      try {
-        const latest = await this.read();
-        const candidates = latest.registry.groups.filter(sourceMatch);
-        if (candidates.length > 1) throw new AppError("REQUIREMENT_GROUP_AMBIGUOUS", "发现多个可能的需求组；请使用 requirement_group_id 明确归属，插件不会按相似文案自动合并");
-        group = candidates[0] ?? group;
-        if (candidates[0] && link === "new") { link = "auto_source_match"; relationship = "same_requirement_child"; }
-        if (!candidates[0]) {
-          latest.registry.groups.push(group);
-          await this.write(latest.files, latest.raw, latest.registry);
+    const {requirement, sources, acceptance, requested_group_id, parent_task_id, continuation_of_task_id} = input;
+    const fingerprints = this.fingerprint(requirement,sources,acceptance);
+    const identity = await documentedIdentity(new ProjectFiles(input.worktree_path), sources);
+    const requirementKey = identity ?? fingerprints.requirement;
+    const files = await this.files(), release = await this.lock(files);
+    try {
+      const {registry,raw} = await this.read();
+      let link: RequirementGroupResolution["link"] = "new";
+      const parent = continuation_of_task_id ?? parent_task_id;
+      const archivedParent = parent ? await historicalMember(files,this.base,parent) : undefined;
+      const explicitId = requested_group_id ?? (parent ? registry.groups.find(g => g.tasks.some(t => t.task_id === parent))?.id ?? archivedParent?.group : undefined);
+      let group: RequirementGroup | undefined;
+      if (explicitId || parent) {
+        group = registry.groups.find(g => g.id === explicitId);
+        if (!group && explicitId) group = await historicalGroup(files,this.base,explicitId,this.repositoryKey);
+        if (!group) throw new AppError(parent ? "REQUIREMENT_PARENT_NOT_FOUND" : "REQUIREMENT_GROUP_NOT_FOUND","找不到指定的父任务或需求组");
+        if (group.status !== "active") throw new AppError("REQUIREMENT_GROUP_INACTIVE","此需求组已结束");
+        for (const id of [parent_task_id,continuation_of_task_id]) {
+          if (id && !group.tasks.some(t => t.task_id === id) && (await historicalMember(files,this.base,id))?.group !== group.id)
+            throw new AppError("REQUIREMENT_PARENT_NOT_FOUND","父任务不属于当前需求组");
         }
-      } finally { await release(); }
-    }
-    if (parent_task_id && !group.tasks.some(task => task.task_id === parent_task_id)) throw new AppError("REQUIREMENT_PARENT_NOT_FOUND", `任务 ${parent_task_id} 不属于需求组 ${group.id}`);
-    if (continuation_of_task_id && !group.tasks.some(task => task.task_id === continuation_of_task_id)) throw new AppError("REQUIREMENT_PARENT_NOT_FOUND", `任务 ${continuation_of_task_id} 不属于需求组 ${group.id}`);
-    const active = group.tasks.filter(task => task.phase === "active");
-    const sameWorktree = active.filter(task => task.branch === input.branch && this.sameWorktree(task.worktree_path, input.worktree_path));
-    if (sameWorktree.length) throw new AppError("ACTIVE_TASK_EXISTS", `当前工作树已有活跃任务 ${sameWorktree[0]!.task_id}；同一工作树不能并行写入，若是同一需求请切换到独立工作树`);
-    const related = active.filter(task => !this.sameWorktree(task.worktree_path, input.worktree_path) && this.overlap(task.scope_paths, input.scope_paths));
-    const relatedTaskIds = [...new Set(related.map(task => task.task_id))];
-    return { group_id: group.id, requirement_fingerprint: fingerprints.requirement, relationship,
-      link, scope_state: !active.length ? "standalone" : related.length ? "scope_overlap_review" : "parallel_allowed",
-      related_task_ids: relatedTaskIds };
+        link = "explicit";
+      } else if (fingerprints.sourceFingerprints.length) {
+        const matches = registry.groups.filter(g => g.status === "active" && g.tasks.some(t => t.phase === "active")
+          && g.requirement_fingerprint === requirementKey && (identity !== undefined || g.acceptance_fingerprint === fingerprints.acceptance
+          && JSON.stringify(g.source_fingerprints) === JSON.stringify(fingerprints.sourceFingerprints)));
+        if (matches.length > 1) throw new AppError("REQUIREMENT_GROUP_AMBIGUOUS","有多个相符的需求组，请明确父任务或需求组");
+        group = matches[0]; if (group) link = "auto_source_match";
+      }
+      const now = new Date().toISOString();
+      group ??= RequirementGroup.parse({schema_version:1,id:"rg-"+randomUUID(),repository_key:this.repositoryKey,requirement_fingerprint:requirementKey,
+        source_fingerprints:fingerprints.sourceFingerprints,acceptance_fingerprint:fingerprints.acceptance,created_at:now,updated_at:now,status:"active",tasks:[]});
+      const relationship = continuation_of_task_id ? "continuation" : link === "new" ? "new_requirement" : "same_requirement_child";
+      const active = group.tasks.filter(t => t.phase === "active");
+      if (active.some(t => t.branch === input.branch && this.sameWorktree(t.worktree_path,input.worktree_path)))
+        throw new AppError("ACTIVE_TASK_EXISTS","当前工作树已有活跃任务，请续接原任务或使用独立工作树");
+      const related = active.filter(t => !this.sameWorktree(t.worktree_path,input.worktree_path) && this.overlap(t.scope_paths,input.scope_paths));
+      if (!registry.groups.some(g => g.id === group!.id)) registry.groups.push(group);
+      if (input.opening) {
+        if (group.tasks.length >= 95) {
+          await archiveMembers(files,this.base,group.id,group.tasks.filter(t=>t.phase==="closed"||t.phase==="aborted"));
+          group.tasks = group.tasks.filter(t=>t.phase==="active"||t.phase==="suspended");
+        }
+        await reserveTask(files,this.base,input.opening.task_id,group.id);
+        group.tasks.push({task_id:input.opening.task_id,worktree_path:input.worktree_path,branch:input.branch,requirement_role:input.opening.role,
+          scope_paths:input.scope_paths,phase:"active",relationship,updated_at:now});
+      }
+      try { if (input.opening || link === "new") await this.write(files,raw,registry); }
+      catch (error) {
+        if (input.opening) await releaseReservation(files, this.base, input.opening.task_id, group.id).catch(() => {});
+        throw error;
+      }
+      return {group_id:group.id,requirement_fingerprint:requirementKey,relationship,link,scope_state:!active.length?"standalone":related.length?"scope_overlap_review":"parallel_allowed",related_task_ids:related.map(t=>t.task_id)};
+    } finally { await release(); }
+  }
+
+  /** 仅撤销本次尚未落盘的任务预留，保留已经加入同组的其他工作树。 */
+  async cancelOpening(groupId:string, taskId:string) {
+    const files=await this.files(), unlock=await this.lock(files);
+    try {
+      const {registry,raw}=await this.read();
+      const group=registry.groups.find(g=>g.id===groupId);
+      if (!group || !await releaseReservation(files,this.base,taskId,groupId)) return;
+      group.tasks=group.tasks.filter(t=>t.task_id!==taskId);
+      if (!group.tasks.length) registry.groups=registry.groups.filter(g=>g.id!==groupId);
+      await this.write(files,raw,registry);
+    } finally { await unlock(); }
   }
 
   /** 任务保存成功后登记工作树和范围；登记是追加式，供其它 worktree 判断同组关系。 */
@@ -335,11 +329,18 @@ export class RequirementGroupStore {
     const files = await this.files(), release = await this.lock(files);
     try {
       const current = await this.read();
-      const group = current.registry.groups.find(item => item.id === entry.group_id);
+      let group = current.registry.groups.find(item => item.id === entry.group_id);
+      if (!group) {
+        group = await historicalGroup(files,this.base,entry.group_id,this.repositoryKey);
+        if (group) current.registry.groups.push(group);
+      }
       if (!group) throw new AppError("REQUIREMENT_GROUP_NOT_FOUND", `需求组 ${entry.group_id} 不存在`);
       if (group.status !== "active" && entry.phase === "active") throw new AppError("REQUIREMENT_GROUP_INACTIVE", `需求组 ${entry.group_id} 已处于 ${group.status} 状态，不能恢复活跃任务`);
       const existing = group.tasks.find(task => task.task_id === entry.task_id);
-      if (existing && existing.phase === (entry.phase ?? "active")) {
+      if (existing && existing.phase === (entry.phase ?? "active") && existing.branch === entry.branch
+        && this.sameWorktree(existing.worktree_path, entry.worktree_path) && existing.requirement_role === entry.requirement_role
+        && existing.relationship === entry.relationship && JSON.stringify(existing.scope_paths) === JSON.stringify(entry.scope_paths)) {
+        await releaseReservation(files,this.base,entry.task_id,group.id);
         return { group, ...this.registrationState(group, entry) };
       }
       if ((entry.phase ?? "active") === "active"
@@ -354,6 +355,7 @@ export class RequirementGroupStore {
       }] });
       current.registry.groups = current.registry.groups.map(item => item.id === group.id ? next : item);
       await this.write(current.files, current.raw, current.registry);
+      await releaseReservation(files,this.base,entry.task_id,group.id);
       return { group: next, ...this.registrationState(next, entry) };
     } finally { await release(); }
   }
@@ -372,7 +374,7 @@ export class RequirementGroupStore {
   }
 
   async group(id: string) {
-    const { registry } = await this.read();
-    return registry.groups.find(item => item.id === id);
+    const { files, registry } = await this.read();
+    return registry.groups.find(item => item.id === id) ?? await historicalGroup(files,this.base,id,this.repositoryKey);
   }
 }

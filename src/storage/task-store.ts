@@ -265,7 +265,8 @@ export class TaskStore {
         throw new AppError("STATE_CORRUPT", "保存的任务 ID 与文件名不一致");
       this.assertBinding(task, paths.root);
       if (task.phase !== "active") continue;
-      if (task.baseline_branch) activeBranches[task.baseline_branch] = task.id;
+      // 空字符串不是合法 Git 分支名，专用于本工作树的分离 HEAD。
+      activeBranches[task.baseline_branch ?? ""] = task.id;
       if (task.baseline_branch !== branch) continue;
       if (active)
         throw new AppError(
@@ -609,10 +610,11 @@ export class TaskStore {
 
   private async updateActiveIndex(paths: StatePaths, task: Task): Promise<void> {
     const current = await this.readActiveIndex(paths);
-    if (!current || !task.baseline_branch) return;
+    if (!current) return;
+    const key = task.baseline_branch ?? "";
     const branches = { ...current.branches };
-    if (task.phase === "active") branches[task.baseline_branch] = task.id;
-    else if (branches[task.baseline_branch] === task.id) delete branches[task.baseline_branch];
+    if (task.phase === "active") branches[key] = task.id;
+    else if (branches[key] === task.id) delete branches[key];
     await this.writeActiveIndex(paths, branches);
   }
 

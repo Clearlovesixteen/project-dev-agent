@@ -15,7 +15,7 @@ import {
 import { ImplementationBasisRecordSchema } from "../quality/basis-contracts.js";
 import { ValidationPlanRecordSchema } from "../quality/validation-contracts.js";
 import { BusinessPlanRecord } from "../quality/business-plan-contracts.js";
-import { RequirementTaskKind } from "../coordination/requirement-groups.js";
+import { RequirementTaskKind } from "./requirement-group.js";
 import {
   BusinessDeltaRecordSchema,
   BusinessDeltaCheckSchema,

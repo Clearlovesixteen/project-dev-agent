@@ -191,3 +191,44 @@ test("需求组登记在锁内重算范围，避免并发工作树漏掉重叠�
     results.find(result => result.scope_state !== "scope_overlap_review")?.group.tasks.at(-1)?.task_id,
   ]);
 });
+
+test("超过 200 个终态需求后仍可续接归档父任务，旧格式迟到写入保持可见", async t => {
+  const fixture = await createGitFixture(); t.after(fixture.cleanup);
+  const b = await bindWorktree(fixture.path), store = new RequirementGroupStore(b.repo_identity);
+  const input = { sources: [], acceptance: baseInput.acceptance_criteria, branch: b.branch, worktree_path: b.root, scope_paths: ["src/view.js"] };
+  const key = createHash("sha256").update(b.repo_identity).digest("hex");
+  const registry = "project-dev-agent/requirement-groups/" + key + "/registry.json";
+  const files = new ProjectFiles(b.repo_identity);
+  const seed = await store.resolve({ ...input, requirement: "历史需求" });
+  await store.register({ ...input, group_id: seed.group_id, task_id: "history-0", requirement_role: "full", relationship: "new_requirement", phase: "closed" });
+  // 构造 0.16.3 可解析且超过旧写入阈值的真实登记格式，每条均有独立的任务、组 ID。
+  const old = await files.read(registry, 1_000_000), data = JSON.parse(old);
+  const sample = data.groups[0];
+  data.groups = Array.from({length:145}, (_, k) => ({ ...sample, id: k ? "history-group-" + k : seed.group_id,
+    tasks: [{ ...sample.tasks[0], task_id: "history-" + k }] }));
+  const oversized = JSON.stringify(data);
+  assert.ok(Buffer.byteLength(oversized) > 65536);
+  await files.replace(registry, oversized, old, 1_000_000);
+  // 模拟磁盘耗尽发生在历史写完、活跃入口尚未替换的时刻；旧视图始终完整。
+  const replace = ProjectFiles.prototype.replace;
+  const failure = t.mock.method(ProjectFiles.prototype, "replace", function(this:ProjectFiles, ...args:Parameters<typeof replace>){
+    if (args[0] === registry) throw Object.assign(new Error("模拟磁盘已满"),{code:"ENOSPC"});
+    return replace.apply(this,args);
+  });
+  await assert.rejects(store.resolve({...input,requirement:"中断的迁移"}),/磁盘已满/);
+  failure.mock.restore();
+  assert.equal(await files.read(registry,1_000_000),oversized);
+  for (let k = 145; k < 204; k++) {
+    const group = await store.resolve({ ...input, requirement: "另一项历史需求" + k });
+    await store.register({ ...input, group_id:group.group_id, task_id:"history-" + k, requirement_role:"full", relationship:"new_requirement", phase:"closed" });
+  }
+  assert.equal((await store.group(seed.group_id))?.tasks[0]?.task_id, "history-0");
+  const raw = await files.read(registry, 65536), before = JSON.parse(raw);
+  // 模拟升级前仍活跃的旧写端，在原 v1 权威文件提交后才启动新的消费者。
+  before.groups.push({ ...sample, id:"late-legacy", tasks:[{ ...sample.tasks[0], task_id:"late-task" }] });
+  await files.replace(registry, JSON.stringify(before), raw);
+  const reopened = new RequirementGroupStore(b.repo_identity);
+  assert.equal((await reopened.group("late-legacy"))?.tasks[0]?.task_id, "late-task");
+  const child = await reopened.resolve({ ...input, requirement:"续接较早需求", parent_task_id:"history-0" });
+  assert.equal(child.group_id, seed.group_id);
+});
