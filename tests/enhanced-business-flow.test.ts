@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -9,6 +10,8 @@ import { digest } from "../src/knowledge/document.js";
 import { businessDeltaScenarios } from "../src/quality/business-deltas.js";
 import { runValidation } from "../src/quality/validation-runner.js";
 import { ProjectFiles } from "../src/storage/project-files.js";
+import { ProjectKnowledgeRepository } from "../src/project-knowledge/repository.js";
+import { recoverModelVerification } from "../src/project-knowledge/model-verification.js";
 import { readProjectKnowledge } from "../src/project-knowledge/service.js";
 import { TaskService } from "../src/task-service.js";
 import { ruleFingerprint } from "../src/understanding/model-evidence.js";
@@ -56,9 +59,16 @@ test('详情保持可读', () => assert.equal(detail(), 'details'));
 `;
 }
 
-for (const input of ["sdd", "prd"] as const) test(`${input.toUpperCase()} 贯通原文、范围、真实场景和模型回写`, async t => interactionStorage.run({ session_id: "business-flow-owner" }, async () => {
+for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "changed"] as const) test(`${mode.toUpperCase()} 贯通原文、范围、真实场景和模型回写`, async t => interactionStorage.run({ session_id: "business-flow-owner" }, async () => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
-  const binding = await bindWorktree(fixture.path), files = new ProjectFiles(binding.root);
+  const input = (mode === "sdd" || mode === "partial") ? "sdd" : "prd";
+  let root = fixture.path;
+  if (mode === "deleted") {
+    root = join(fixture.root, "temporary-development");
+    execFileSync("git", ["worktree", "add", "-q", "--detach", root], {cwd:fixture.path});
+  }
+  let binding = await bindWorktree(root);
+  const files = new ProjectFiles(binding.root);
   const service = new TaskService(binding), understanding = new UnderstandingService(binding);
   const existing = input === "sdd";
   const put = async (path: string, content: string) => {
@@ -81,7 +91,7 @@ for (const input of ["sdd", "prd"] as const) test(`${input.toUpperCase()} 贯通
     await put(consumerFile, "export { canSync } from './purchase-policy.mjs';\n");
     await understanding.scan({});
     const recorded = await understanding.record({ ...modelInfo, id: modelId, schema_version: 3, scan_id: (await readMap(files))!.scan_id,
-      revision_reason: "核对已有同步权限", related_paths: [policyFile, consumerFile], sources: [code("old", oldPolicy), code("old-detail", oldPolicy, 2)], rules: [original],
+      revision_reason: "核对已有同步权限", related_paths: [policyFile, consumerFile], sources: [code("old", oldPolicy), code("old-detail", oldPolicy, 2)], rules: mode === "partial" ? [original, {id:"uncovered",description:"另一项独立规则",responsibility:"frontend",basis:"observed",conditions:["详情读取"],exceptions:[],source_ids:["old-detail"]}] : [original],
       relations: [{ id: "list", kind: "used_by", target_path: consumerFile, rule_ids: [ruleId], source_ids: ["old"], reason: "采购列表使用同一个同步权限入口" }] });
     assert.equal(recorded.outcome, "ok", JSON.stringify(recorded));
   }
@@ -218,8 +228,48 @@ for (const input of ["sdd", "prd"] as const) test(`${input.toUpperCase()} 贯通
   assert.equal(repeated.outcome, "ok", JSON.stringify(repeated));
   assert.equal((await models(files))[0]?.revision, model?.revision);
   task = TaskSchema.parse(((await service.check({ task_id: task.id })).data as any).recorded_task);
-  await update({ phase: "closed", review_snapshot: token });
+  const publishOriginal = ProjectKnowledgeRepository.prototype.publish;
+  const failure = ["retry", "deleted", "lost-ack", "changed"].includes(mode);
+  const injected = failure ? t.mock.method(ProjectKnowledgeRepository.prototype, "publish", async function(this:ProjectKnowledgeRepository, value:Parameters<typeof publishOriginal>[0]) {
+    if (value.operation_id.startsWith("model-verify:")) {
+      if (mode === "lost-ack") await publishOriginal.call(this, value);
+      throw new Error("模拟写入中断或确认丢失");
+    }
+    return publishOriginal.call(this, value);
+  }) : undefined;
+  const closed = await update({ phase: "closed", review_snapshot: token });
   assert.equal(task.phase, "closed");
+  if (injected) {
+    injected.mock.restore();
+    assert.ok(closed.diagnostics.some(d => d.code === "PROJECT_MODEL_VERIFICATION_PENDING"));
+    if (mode === "changed") {
+      await put(policyFile, actual + "\n// 新的未验收改动\n");
+      const result=await service.check({task_id:task.id});
+      assert.ok(result.diagnostics.some(d=>d.code==="PROJECT_MODEL_VERIFICATION_REVIEW_REQUIRED"));
+      return;
+    }
+    if (mode === "deleted") {
+      // 在同一项目留下内容一致的集成工作树，然后真的回收原工作树及其任务文件。
+      const paths = execFileSync("git", ["ls-files", "-co", "--exclude-standard", "-z"], {cwd:root}).toString().split("\0").filter(Boolean);
+      for (const path of paths) {
+        const dest = join(fixture.path, path);
+        await mkdir(dirname(dest),{recursive:true}); await writeFile(dest, await readFile(join(root,path)));
+      }
+      execFileSync("git", ["worktree","remove","--force",root],{cwd:fixture.path});
+      binding = await bindWorktree(fixture.path);
+      assert.deepEqual(await recoverModelVerification(binding), []);
+    } else {
+      const recheck = await service.check({task_id:task.id});
+      assert.ok(!recheck.diagnostics.some(d => d.code.startsWith("PROJECT_MODEL_VERIFICATION")), JSON.stringify(recheck.diagnostics));
+    }
+    const repo = (await ProjectKnowledgeRepository.openExisting(binding.repo_identity))!;
+    const before = (await repo.current())!.transaction_id;
+    await recoverModelVerification(binding);
+    assert.equal((await repo.current())!.transaction_id, before);
+  }
   const verified = await readProjectKnowledge(binding);
-  assert.equal(verified.selected_models?.find(item => item.model_id === modelId)?.trust.state, "verified");
+  if (mode === "partial") {
+    assert.ok(closed.diagnostics.some(d=>d.code==="PROJECT_MODEL_VERIFICATION_INTEGRATION_REQUIRED"),JSON.stringify(closed.diagnostics));
+    assert.notEqual(verified.selected_models?.find(item=>item.model_id===modelId)?.trust.state,"verified");
+  } else assert.equal(verified.selected_models?.find(item => item.model_id === modelId)?.trust.state, "verified");
 }));

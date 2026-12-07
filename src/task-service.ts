@@ -69,7 +69,7 @@ import {
   TaskUpdateInputSchema,
 } from "./tools/inputs.js";
 import { ProjectFiles } from "./storage/project-files.js";
-import { verifyClosedTaskModels } from "./project-knowledge/model-verification.js";
+import { stageModelVerification, finishModelVerification, recoverModelVerification } from "./project-knowledge/model-verification.js";
 import { loadKnowledge, knowledgeSourceChecker } from "./knowledge/repository.js";
 import { reviewSnapshot } from "./git/review-snapshot.js";
 import { captureMergeRecovery, assertMergeResolved, assertMergeRecovery } from "./git/merge-recovery.js";
@@ -941,11 +941,11 @@ export class TaskService {
           }
           return next;
         })(prior);
+      const modelIntents = candidate.phase === "closed" && verifiedReviewSnapshot
+        ? await stageModelVerification(this.binding, candidate, request.expected_revision + 1, verifiedReviewSnapshot) : [];
       const saved = await this.store.updateCandidate(request.task_id, request.expected_revision, candidate);
+      const verificationDiagnostics = await finishModelVerification(this.binding, modelIntents, saved);
       const sync = await this.syncRequirementGroup(saved, "update");
-      const verificationDiagnostics = saved.phase === "closed" && verifiedReviewSnapshot
-        ? await verifyClosedTaskModels(this.binding, saved, verifiedReviewSnapshot)
-        : [];
       return {
         outcome: "ok",
         code: "TASK_UPDATED",
@@ -1009,11 +1009,12 @@ export class TaskService {
         throw new AppError("TASK_BINDING_MISMATCH", "该任务属于其他仓库");
       // 续接只确认任务、归属与当前基线；冲突恢复任务允许仍存在已登记的冲突。
       // 此路径不签发快照、不改变已验收计数，终端验证和交付仍需完整审查。
+      const writeback = task.phase === "closed" ? await recoverModelVerification(this.binding, task.id) : [];
       if (request.mode === "resume") {
         if (request.include_evaluation) throw new AppError("INVALID_INPUT", "项目评估应使用 review 模式");
         if (task.phase !== "active") return {
           outcome: "incomplete", code: "TASK_INACTIVE", data: { mode: "resume", task_id, revision: task.revision, phase: task.phase },
-          diagnostics: [{ code: "TASK_INACTIVE", message: "此任务已结束或挂起，不能在本轮直接续接。" }],
+          diagnostics: [{ code: "TASK_INACTIVE", message: "此任务已结束或挂起，不能在本轮直接续接。" }, ...writeback],
         };
         await assertBaseline(this.binding, task);
         return { outcome: "ok", code: "TASK_CONTINUATION_READY", data: {
@@ -1037,6 +1038,7 @@ export class TaskService {
               : {}),
           },
           diagnostics: [
+            ...writeback,
             {
               code: "TASK_INACTIVE",
               message:

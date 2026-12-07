@@ -317,7 +317,7 @@ function taskCoversAllModelRules(task: Awaited<ReturnType<TaskStore["load"]>>, m
  * 传入的 verified 标志。提交前再次核对当前源码唯一匹配、计划基线、
  * 全部规则验收和当前事务，避免并行工作树或部分验收把旧结论标成最新。
  */
-export async function publishModelVerification(binding: WorktreeBinding, rawInput: ModelVerificationInput): Promise<{ snapshot_id: string; source_stamp_id: string }> {
+export async function publishModelVerification(binding: WorktreeBinding, rawInput: ModelVerificationInput, journal?: { verifiedAt: string; saveProof: (object: ObjectEnvelope) => Promise<void> }): Promise<{ snapshot_id: string; source_stamp_id: string }> {
   const input = ModelVerificationInputSchema.parse(rawInput);
   const task = await new TaskStore(binding.root).load(input.task_id);
   if (task.repo_identity !== binding.repo_identity || task.worktree_path !== binding.root || task.phase !== "closed")
@@ -345,7 +345,7 @@ export async function publishModelVerification(binding: WorktreeBinding, rawInpu
   const priorTrust = modelTrust(snapshot.trust);
   const currentModel = worktreeModel(binding.root, snapshot.content, input.model_id);
   if (!taskCoversAllModelRules(task, currentModel, input.review_snapshot))
-    throw new AppError("PROJECT_MODEL_VERIFICATION_REVIEW_REQUIRED", "当前任务没有覆盖该业务模型的全部规则，模型继续保持候选状态");
+    throw new AppError("PROJECT_MODEL_VERIFICATION_INTEGRATION_REQUIRED", "当前任务没有覆盖该业务模型的全部规则，模型继续保持候选状态");
   if (input.base_snapshot_id && !snapshotDescendsFrom(snapshots, input.snapshot_id, input.base_snapshot_id))
     throw new AppError("PROJECT_MODEL_VERIFICATION_REVIEW_REQUIRED", "当前模型快照不属于任务计划记录的模型基线，请重新读取并复核");
   const paths = [...new Set([...snapshot.source_fingerprints, ...snapshot.dependency_fingerprints].map(item => item.path))];
@@ -357,9 +357,10 @@ export async function publishModelVerification(binding: WorktreeBinding, rawInpu
   if (isVerifiedTrust(priorTrust, selected.state)) return { snapshot_id: input.snapshot_id, source_stamp_id: source_stamp.stamp_id };
   const verified = ModuleSnapshotSchema.parse({ ...snapshot, parent_snapshot_ids: [input.snapshot_id],
     trust: { state: "verified", reason: "task_review_and_validation_passed", source_stamp_id: source_stamp.stamp_id,
-      review_snapshot: input.review_snapshot, verified_at: new Date().toISOString(), verified_by: `task:${input.task_id}` } });
+      review_snapshot: input.review_snapshot, verified_at: journal?.verifiedAt ?? new Date().toISOString(), verified_by: `task:${input.task_id}` } });
   const envelope = ObjectEnvelopeSchema.parse({ schema_version: 1, object_type: "module_snapshot",
     object_id: digest(JSON.stringify(verified)), content: verified });
+  await journal?.saveProof(envelope);
   await repository.publish({ operation_id: input.operation_id, objects: [envelope], ...(input.expected_transaction_id !== undefined ? { expected_transaction_id: input.expected_transaction_id } : {}) });
   return { snapshot_id: envelope.object_id, source_stamp_id: source_stamp.stamp_id };
 }

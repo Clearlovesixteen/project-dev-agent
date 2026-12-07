@@ -1,3 +1,4 @@
+import { recoverModelVerification } from "./project-knowledge/model-verification.js";
 import { rename, unlink } from "node:fs/promises";
 import { z } from "zod";
 import { AppError } from "./domain/error.js";
@@ -221,6 +222,6 @@ export async function prepareProject(
         ? "调用 project_prepare 并传 apply: true，准备本地忽略规则后再调用 task_open。"
         : "阅读现有指令和相关代码，再建立本次任务。首次使用时知识库为空是正常情况。",
     },
-    diagnostics: [],
+    diagnostics: apply ? await recoverModelVerification(binding) : [],
   };
 }
