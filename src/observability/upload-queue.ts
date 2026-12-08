@@ -2,7 +2,7 @@ import { opendir } from "node:fs/promises";
 import type { ProjectFiles } from "../storage/project-files.js";
 import { hasCode } from "../storage/project-files.js";
 import { DiagnosticEvent, type TelemetryEvent } from "./contracts.js";
-import { EVENT_DIRECTORY } from "./writer.js";
+import { EVENT_DIRECTORY, EVENT_FILENAME, MAX_LOG_BYTES, MAX_LOG_DAYS, MAX_LOG_FILES } from "./daily-events.js";
 import { inspectRemoteEvent, type RejectionReason } from "./batch.js";
 
 export type UploadPositions = Record<string, number>;
@@ -17,18 +17,24 @@ export async function uploadQueue(files: ProjectFiles, epoch: string, previous: 
   try {
     let inspected = 0;
     for await (const entry of await opendir(await files.path(EVENT_DIRECTORY))) {
-      if (++inspected > 80) { truncated = true; break; }
-      if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry.name)) continue;
-      if (names.length >= 40) { truncated = true; break; }
+      if (++inspected > MAX_LOG_FILES * 2) { truncated = true; break; }
+      if (!EVENT_FILENAME.test(entry.name)) continue;
+      if (names.length >= MAX_LOG_FILES) { truncated = true; break; }
       names.push(entry.name);
     }
   } catch (error) { if (!hasCode(error, "ENOENT")) throw error; }
   names.sort();
-  const positions = Object.fromEntries(names.filter(name => previous[name] !== undefined).map(name => [name, previous[name]!]));
+  const positions = truncated ? { ...previous } : Object.fromEntries(names.filter(name => previous[name] !== undefined).map(name => [name, previous[name]!]));
+  const activeDays = new Set<string>();
   const pages: UploadPage[] = []; let batch: TelemetryEvent[] = [], discarded: LocalUploadRejection[] = [], invalid = 0;
   const flush = () => { pages.push({ events: batch, positions: { ...positions }, discarded }); batch = []; discarded = []; };
   for (const name of names) {
-    const lines = (await files.read(`${EVENT_DIRECTORY}/${name}`, 1_056_768)).split("\n");
+    const lines = (await files.read(`${EVENT_DIRECTORY}/${name}`, MAX_LOG_BYTES + 8192)).split("\n");
+    if ((positions[name] ?? 0) >= lines.length - 1) continue;
+    // 窗口按有新行的日期计数。已确认的日期不能反复占位，同日的预留文件有独立行游标。
+    const day = name.slice(0, 10);
+    if (!activeDays.has(day) && activeDays.size >= MAX_LOG_DAYS) { truncated = true; break; }
+    activeDays.add(day);
     // 没有换行的尾部可能还在追加，不能消费或推进。
     for (let index = positions[name] ?? 0; index < lines.length - 1; index++) {
       let raw: unknown;

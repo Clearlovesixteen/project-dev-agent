@@ -12,7 +12,7 @@ export const RequirementSourceInput = z
     kind: z.enum(["request", "correction", "document", "image", "unavailable"]),
     path: RelativePathSchema.optional(),
     sha256: ReviewSnapshotSchema.optional(),
-    quote: TextSchema.optional(),
+    quote: TextSchema.optional().describe("request 或 correction 可省略，由服务取已保存的原文。提供引文时必须是逐字片段。"),
     correction_id: IdSchema.optional(),
     locator: TextSchema.optional(),
     reason: TextSchema.optional(),

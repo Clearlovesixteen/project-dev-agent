@@ -52,11 +52,15 @@ async function captureSource(
         ? task.requirement
         : task.corrections.find((item) => item.id === input.correction_id)
             ?.description;
-    if (!original || input.quote !== undefined && !original.includes(input.quote))
+    if (!original)
       throw new AppError(
         "REQUIREMENT_SOURCE_INVALID",
-        "需求依据须匹配本任务已保存的原话或纠正",
+        `来源 ${input.id} 未找到对应的已保存原文，请核对 correction_id 或使用原始需求来源 task-request。`,
       );
+    if (input.quote !== undefined && !original.includes(input.quote))
+      throw new AppError("REQUIREMENT_SOURCE_INVALID",
+        `来源 ${input.id} 的引文与原文不符。引用整条已保存要求时省略 quote，节选时填写连续原文。`,
+        { source_id: input.id, field: "quote" });
     if (input.sha256 && input.sha256 !== digest(original)) throw new AppError("REQUIREMENT_SOURCE_STALE", "需求或纠正来源与指定版本不一致");
     // 已保存原文可直接引用；省略 quote 时由服务补齐，不能由模型猜写摘要。
     return RequirementSourceInput.parse({ ...input, quote: input.quote ?? original, sha256: digest(original) });

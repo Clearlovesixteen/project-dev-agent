@@ -32,7 +32,7 @@ codex -c 'marketplaces.project-dev-team.sparse_paths=[".agents/plugins","plugins
 
 同时检查退出码和 JSON `errors`。退出码非零、返回错误或下载未完成，都不能宣称更新成功：
 
-- 下载超时、连接中断或 `early EOF`：用相同轻量命令最多再试一次，合计不超过两次；再次失败就说明具体阶段并保留旧版。
+- 下载超时、连接中断或 `early EOF` 时最多再试一次。若已配置源是官方 `github.com` 的 SSH 22 端口且错误属于传输中断，第二次在稀疏刷新命令的 `plugin` 之前追加 `-c 'marketplaces.project-dev-team.source="ssh://git@ssh.github.com:443/Clearlovesixteen/project-dev-agent.git"'`，沿用原 ref、稀疏目录和正常主机密钥校验。HTTPS、自定义源及已用 443 的源用原命令重试。两次均失败时报告失败阶段。
 - 身份验证、主机密钥校验、权限或配置错误：立即停止，报告原因，不反复重试、不跳过 SSH 校验、不修改全局 Git/SSH 设置，也不自动切换协议。
 - 不支持的 CLI 命令、沙箱拒绝或非预期错误：报告具体阻塞，不能把本地权限问题归因于网络。
 
@@ -43,6 +43,8 @@ codex -c 'marketplaces.project-dev-team.sparse_paths=[".agents/plugins","plugins
 回执 `reload_required` 或诊断 `PLUGIN_RELOAD_REQUIRED` 表明当前会话需要重新连接。重开会话后再核对一次。回执 `unverified` 表示启动目录清单未能确认，保留未核实状态。旧服务的声明没有 `expected_version` 时使用 `plugin_status({})`，将返回的 `version` 与安装版本比对。仍有偏差时停止本轮重复调用，保留原任务，并说明待重载的当前版本。只有新会话的实际运行版本与安装记录一致，才能确认升级已生效。
 
 刷新成功后，用相同 `-c` 覆盖执行 `plugin list --marketplace project-dev-team --json`，核对安装版本。读取本次 `upgradedRoots` 内对应发布目录的清单：旧版为 `plugins/project-dev-agent/plugin.json`，0.12 起为 `plugins/project-dev-agent/.codex-plugin/plugin.json`，本地源则在其现有根目录查找。只在第一个文件确实不存在时检查兼容入口，读取失败或内容损坏不能当作版本不存在。比较源版本与安装版本；版本不一致或没有可核对的源版本、安装记录时，不能报告“已是最新版”。不要为满足旧路径另写根清单，否则宿主会选错入口而漏掉钩子。
+
+正常刷新也可能返回空的 `upgradedRoots`。此时从 `plugin marketplace list --json` 取得同名源的 `root`，核对该目录清单和安装版本。对 Git 源再核对本地 HEAD 与已配置 ref 的远端提交（分支用 `refs/heads/<ref>`，附注标签取解引用后的提交）；无法核实远端时如实报告。
 
 若源已成功刷新，但原生客户端未同步已安装缓存，使用相同覆盖执行 `plugin add project-dev-agent@project-dev-team --json` 确保安装，再核验版本；刷新失败时不得继续此步并把旧缓存当作新版。
 

@@ -45,6 +45,7 @@ import { initializePluginRuntime } from "./runtime/startup.js";
 import { enhancedModelWrites } from "./runtime/business-model-release.js";
 import { startUploadScheduler } from "./observability/upload-scheduler.js";
 import { uploadDiagnostics } from "./observability/uploader.js";
+import { DiagnosticWriter } from "./observability/writer.js";
 import {
   ContextInput,
   ModelRecordInput,
@@ -526,7 +527,15 @@ export async function startPluginServer(): Promise<void> {
   // 启动自动迁移旧 manual，并独立初始化新安装的默认诊断；不依赖模型调用设置命令。
   await initializePluginRuntime(settings.home);
   const server = createServer((project) => settings.bind(project), undefined, settings);
-  const stop = startUploadScheduler(settings.home, () => uploadDiagnostics(settings.home, 1000));
+  // 常驻 MCP 后台异步发送，使用完整的发送预算，慢代理不占用钩子或业务工具的调用时间。
+  const writer = new DiagnosticWriter(settings.home);
+  let lastPrunedDay: string | undefined;
+  const stop = startUploadScheduler(settings.home, async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    // 只在后台维护两个日文件的保留期。上传持锁时推迟清理，交互请求无需等待。
+    if (day !== lastPrunedDay && await writer.prune()) lastPrunedDay = day;
+    return uploadDiagnostics(settings.home);
+  });
   const previousClose = server.server.onclose;
   server.server.onclose = () => { stop(); previousClose?.(); };
   try { await server.connect(new StdioServerTransport()); }

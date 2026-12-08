@@ -21,7 +21,12 @@ export function inputFieldIssues(error: z.ZodError, raw: unknown): FieldIssue[] 
   return error.issues.slice(0, MAX_ISSUES).map(issue => {
     const field = issue.path.reduce<string>((prefix, key) => typeof key === "number"
       ? prefix + "[" + key + "]" : [prefix, String(key)].filter(Boolean).join("."), "") || "arguments";
-    const detail = { field, reason: issue.code };
+    // 高频误填只补充契约形状，不回显或替调用者编造来源、证据、命令参数。
+    let hint: string | undefined;
+    if (issue.path[2] === "sources" && issue.path[0] === "change_items") hint = "sources 填对象数组，每项包含 kind（code、document、experience）与真实 reference。";
+    if (issue.path[2] === "evidence") hint = "evidence 填对象数组，每项包含 kind（code、test、manual）、reference 和 summary。";
+    if (issue.path[0] === "validation_plan" && issue.path.at(-1) === "command") hint = "command 只填可执行文件，参数逐项放到 args 数组。";
+    const detail = { field, reason: issue.code, ...(hint ? { hint } : {}) };
     if (issue.code === "invalid_value") return { ...detail, allowed: issue.values.filter((value): value is string | number | boolean =>
       typeof value === "string" || typeof value === "number" || typeof value === "boolean") };
     if (issue.code === "invalid_type") return { ...detail, expected: issue.expected };
@@ -29,7 +34,7 @@ export function inputFieldIssues(error: z.ZodError, raw: unknown): FieldIssue[] 
       const value = issue.path.reduce<unknown>((at, key) => at && typeof at === "object" && Object.hasOwn(at, key)
         ? (at as Record<PropertyKey, unknown>)[key] : undefined, raw);
       return { ...detail, ...(issue.code === "too_big" ? { maximum: Number(issue.maximum) } : { minimum: Number(issue.minimum) }),
-        ...(Array.isArray(value) || typeof value === "string" ? { actual: value.length } : {}) };
+        ...(typeof value === "number" ? { actual: value } : Array.isArray(value) || typeof value === "string" ? { actual: value.length } : {}) };
     }
     if (issue.code === "custom" && issue.message === relativePathHint) return { ...detail, hint: relativePathHint };
     return detail;

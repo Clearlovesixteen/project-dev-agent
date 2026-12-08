@@ -18,13 +18,13 @@ export const SourceSchema = z.object({
   reference: TextSchema,
   description: TextSchema.optional(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-}).strict();
+}).strict().describe("改动来源对象，填写 kind（code、document 或 experience）和实际 reference；description 可选。");
 
 export const EvidenceSchema = z.object({
   kind: z.enum(["code", "test", "manual"]),
   reference: TextSchema,
   summary: TextSchema,
-}).strict();
+}).strict().describe("验证证据对象，填写 kind（code、test 或 manual）、实际 reference 和结果 summary。");
 
 export type Source = z.infer<typeof SourceSchema>;
 export type Evidence = z.infer<typeof EvidenceSchema>;

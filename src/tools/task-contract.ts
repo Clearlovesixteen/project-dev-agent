@@ -100,7 +100,8 @@ export class TaskInputFailures {
       : "读取当前工具契约，核对所列字段和允许的值。";
     const compact = compactGuidance(input);
     const issues = compact ? wireReferenceIssues(error, input) : [];
-    const fieldIssues = compact ? inputFieldIssues(error, input) : [];
+    // 完整与紧凑回执都要在首行指出可修正的字段；结构化详情仅供紧凑视图使用。
+    const fieldIssues = inputFieldIssues(error, input);
     const planIssues = compact ? independentPlanIssues(input) : [];
     const contract = compact ? this.contractReference(name, input, hint) : undefined;
     const instruction = contract?.contract_state === "reference" ? "按本会话已取得的契约修正所列字段。" : hint;

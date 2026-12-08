@@ -110,14 +110,18 @@ export function importedInsights(raw: unknown, days = 7, trace?: string) {
   if (Array.isArray(raw)) values = raw.flatMap(item => item && typeof item === "object" && "results" in item && Array.isArray(item.results) ? item.results : [item]);
   else if (raw && typeof raw === "object" && "events" in raw && Array.isArray(raw.events)) values = raw.events;
   else throw new Error("导入文件需要是事件数组、events 对象或 Wrangler D1 JSON 导出");
-  const truncated = values.length > 20_000, events: TelemetryEvent[] = []; let invalid = 0;
+  let truncated = values.length > 20_000, invalid = 0;
+  const events: TelemetryEvent[] = [];
   const since = Date.now() - days * 86_400_000;
   for (let value of values.slice(0, 20_000)) {
     try {
       if (value && typeof value === "object" && "payload" in value && typeof value.payload === "string") value = JSON.parse(value.payload);
       const event = DiagnosticEvent.safeParse(value);
       if (!event.success) { invalid++; continue; }
-      if (Date.parse(event.data.occurred_at) >= since && (!trace || event.data.trace_id === trace)) events.push(event.data);
+      if (Date.parse(event.data.occurred_at) < since) continue;
+      // 限额影响该安装的多条链路。按 trace 筛选前先保留采集缺口。
+      if (event.data.reason_code === "DAILY_VOLUME_LIMIT") truncated = true;
+      if (!trace || event.data.trace_id === trace) events.push(event.data);
     } catch { invalid++; }
   }
   return summarizeEvents([...new Map(events.map(event => [`${event.install_id}:${event.event_id}`, event])).values()], { invalid, truncated });

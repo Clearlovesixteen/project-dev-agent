@@ -94,6 +94,21 @@ test("多批发送共用总时间预算，后批超时不影响前批进度或�
   assert.ok(fixture.calls.slice(2).every(batch => batch.events.every(event => !confirmed.has(event.event_id))));
 });
 
+test("慢回执用掉大半预算，下一页留到下轮且不产生网络失败", async t => {
+  let first = true;
+  const fixture = await receiver(t, async (batch, response) => {
+    if (first) { first = false; await new Promise(resolve => setTimeout(resolve, 560)); }
+    acknowledge(response, batch);
+  });
+  await fixture.record(51);
+  const partial = await uploadDiagnostics(fixture.home, 950);
+  assert.equal(partial.state, "pending");
+  assert.equal(partial.sent, 50);
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(JSON.parse(await readFile(fixture.cursor, "utf8")).failures, 0);
+  assert.equal((await uploadDiagnostics(fixture.home)).sent, 1);
+});
+
 test("接收端返回响应头但回执正文未结束时，保留未确认事件并记录回执超时", async t => {
   const fixture = await receiver(t, (_batch, response) => {
     response.writeHead(200, { "Content-Type": "application/json" });
@@ -144,6 +159,9 @@ test("事件文件达到读取窗口时显式返回 pending，避免误报上传
   const result = await uploadDiagnostics(fixture.home);
   assert.equal(result.state, "pending");
   assert.equal(result.sent, 40);
+  const rest = await uploadDiagnostics(fixture.home);
+  assert.equal(rest.state, "ok");
+  assert.equal(rest.sent, 2);
 });
 
 test("未知 HTTP 状态和旧版保存的 522 游标都能继续上传", async t => {

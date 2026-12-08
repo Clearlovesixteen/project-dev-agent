@@ -2,7 +2,7 @@ import { publishedCollectorProxy } from "./helpers/published-collector-proxy.js"
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,8 @@ test("同一长驻打包 MCP 消费独立 Stop 写入的实际事件，无需重
       ids.add(event.event_id);
       indexes.push(n);
     }
+    // 公网接收端超过一秒才确认。测试以客户端收到的回执为准，收到请求本身不算发送成功。
+    await delay(1350);
     response.end(
       JSON.stringify(
         batch.schema_version === 2
@@ -58,6 +60,9 @@ test("同一长驻打包 MCP 消费独立 Stop 写入的实际事件，无需重
   });
   const writer = new DiagnosticWriter(home);
   assert.ok(await writer.record("health.checked"));
+  // 回放已有大量历史日文件的升级场景，确认常驻入口清理过期的普通和优先日志。
+  const expired = ["2000-01-01.jsonl", "2000-01-01.priority.jsonl"].map(name => join(home, "project-dev-agent/telemetry/events", name));
+  for (const path of expired) await writeFile(path, "");
   const env = { ...process.env, ...network, CODEX_HOME: home } as Record<string, string>;
   const bundle = fileURLToPath(new URL("../../plugins/project-dev-agent/runtime/", import.meta.url));
   await client.connect(
@@ -68,12 +73,17 @@ test("同一长驻打包 MCP 消费独立 Stop 写入的实际事件，无需重
       stderr: "pipe",
     }),
   );
-  const wait = async (ready: () => boolean, ms: number) => {
+  const wait = async (ready: () => boolean | Promise<boolean>, ms: number) => {
     const end = performance.now() + ms;
-    while (!ready() && performance.now() < end) await delay(120);
-    assert.ok(ready(), "等待真实运行事件入库超时");
+    while (!await ready() && performance.now() < end) await delay(120);
+    assert.ok(await ready(), "等待真实运行事件入库超时");
   };
+  await wait(async () => {
+    const raw = await readFile(join(home, "project-dev-agent/telemetry/upload.json"), "utf8").catch(() => "");
+    return !!raw && Object.values<number>(JSON.parse(raw).positions).some(position => position > 0);
+  }, 8000);
   await wait(() => ids.size > 0, 8000);
+  for (const path of expired) await assert.rejects(readFile(path), { code: "ENOENT" });
   // 先让进程空闲，再由另一个真实进程产生事件，覆盖没有本进程唤醒信号的情况。
   const hook = spawn(process.execPath, [join(bundle, "hooks.mjs")], { env, stdio: ["pipe", "ignore", "pipe"] });
   const finished = once(hook, "exit");

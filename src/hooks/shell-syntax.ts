@@ -1,6 +1,6 @@
 /** 只做有界静态词法分析；不展开变量、不执行命令，也不把未知脚本当作只读。 */
 export type ShellDialect = "posix" | "powershell" | "cmd";
-export type ShellWord = { value: string; quoted: boolean };
+export type ShellWord = { value: string; quoted: boolean; unquotedGlob?: true };
 export type ShellToken = { kind: "word"; word: ShellWord } | { kind: "operator"; value: string };
 export type ShellSyntax = { state: "parsed"; tokens: ShellToken[] } | { state: "unknown"; reason: "LIMIT" | "DYNAMIC" | "SYNTAX" };
 
@@ -11,11 +11,24 @@ function expansion(text: string, index: number, dialect: ShellDialect) {
     || dialect === "posix" && text[index] === "$" && /[@*#?$!\-]/.test(text[index + 1] ?? "");
 }
 
+/** rg 的固定路径可以包含一组文件名。只识别当前命令的路径参数，后续管道和重定向继续单独解析。 */
+function searchPathChoices(tokens: ShellToken[], prefix: string, suffix: string): string | undefined {
+  if (!/^(?:[A-Za-z0-9_][\w.-]*\/)+[\w.-]*$/.test(prefix)) return undefined;
+  let start = tokens.length;
+  while (start > 0 && tokens[start - 1]?.kind === "word") start--;
+  const program = tokens[start];
+  if (program?.kind !== "word" || program.word.value !== "rg") return undefined;
+  return /^\{[A-Za-z0-9_][\w.-]*(?:,[A-Za-z0-9_][\w.-]*){1,31}\}/.exec(suffix)?.[0];
+}
+
 export function shellSyntax(command: string, dialect: ShellDialect): ShellSyntax {
   if (!command.trim() || command.length > 65_536) return { state: "unknown", reason: "LIMIT" };
   const tokens: ShellToken[] = [];
-  let value = "", quote = "", quoted = false, present = false;
-  const flush = () => { if (present) tokens.push({ kind: "word", word: { value, quoted } }); value = ""; quoted = false; present = false; };
+  let value = "", quote = "", quoted = false, present = false, unquotedGlob = false;
+  const flush = () => {
+    if (present) tokens.push({ kind: "word", word: { value, quoted, ...(unquotedGlob ? { unquotedGlob: true } : {}) } });
+    value = ""; quoted = false; present = false; unquotedGlob = false;
+  };
   for (let index = 0; index < command.length; index++) {
     if (tokens.length > 512) return { state: "unknown", reason: "LIMIT" };
     const char = command[index]!, next = command[index + 1];
@@ -45,6 +58,10 @@ export function shellSyntax(command: string, dialect: ShellDialect): ShellSyntax
     }
     if (/[\r\n]/.test(char)) { flush(); if (tokens.length && tokens.at(-1)?.kind !== "operator") tokens.push({ kind: "operator", value: ";" }); continue; }
     if (/[ \t]/.test(char)) { flush(); continue; }
+    if (dialect === "posix" && char === "{") {
+      const choices = searchPathChoices(tokens, value, command.slice(index, index + 4096));
+      if (choices) { value += choices; index += choices.length - 1; continue; }
+    }
     if (/[(){}]/.test(char)) return { state: "unknown", reason: "SYNTAX" };
     if (/[;&|<>]/.test(char)) {
       flush();
@@ -53,6 +70,8 @@ export function shellSyntax(command: string, dialect: ShellDialect): ShellSyntax
       tokens.push({ kind: "operator", value: operator }); continue;
     }
     if (char === "\0") return { state: "unknown", reason: "SYNTAX" };
+    // 部分引号后的通配符仍由 shell 展开，不能把扩展后的参数当作字面文件名。
+    if (dialect === "posix" && (char === "*" || char === "?" || char === "[")) unquotedGlob = true;
     value += char; present = true;
   }
   if (quote) return { state: "unknown", reason: "SYNTAX" };

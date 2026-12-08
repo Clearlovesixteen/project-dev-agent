@@ -3,11 +3,12 @@ import type { ProjectFiles } from "../storage/project-files.js";
 import { hasCode } from "../storage/project-files.js";
 import { RejectionReason } from "./batch.js";
 import { acquireFileLock } from "../storage/file-lock.js";
+import { EVENT_FILENAME } from "./daily-events.js";
 
 const Receipt = z.object({ batch_id: z.string().regex(/^[a-f0-9]{64}$/), epoch: z.uuid(), at: z.string().datetime(),
   accepted_count: z.number().int().min(0).max(50), omitted_detail_count: z.number().int().min(0).max(50),
   rejected: z.array(z.object({ index: z.number().int().min(0).max(49), reason: RejectionReason }).strict()).max(50),
-  local_rejections: z.array(z.object({ file: z.string().regex(/^\d{4}-\d{2}-\d{2}\.jsonl$/), line: z.number().int().positive(), reason: RejectionReason }).strict()).max(50),
+  local_rejections: z.array(z.object({ file: z.string().regex(EVENT_FILENAME), line: z.number().int().positive(), reason: RejectionReason }).strict()).max(50),
 }).strict();
 const Ledger = z.object({ schema_version: z.literal(1), truncated: z.number().int().nonnegative(), records: z.array(Receipt).max(100) }).strict();
 export type UploadReceipt = z.infer<typeof Receipt>;

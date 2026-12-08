@@ -1,5 +1,5 @@
 import { posix, win32 } from "node:path";
-import type { ShellDialect } from "./shell-syntax.js";
+import type { ShellDialect, ShellWord } from "./shell-syntax.js";
 
 export type CommandClass = "read_only" | "write" | "unknown" | "management";
 /** 规范化跨平台程序名；只处理 exe，不把任意 bat/cmd 脚本伪装成同名系统程序。 */
@@ -24,6 +24,9 @@ function gitCommand(args: string[]): CommandClass {
   if (!action || action.startsWith("-")) return "unknown";
   if (options.some(arg => /^(?:--output|--ext-diff|--textconv|--no-index|--exec)(?:=|$)/.test(arg))) return "unknown";
   if (["fetch", "pull", "switch", "worktree"].includes(action) || action === "checkout" && ["-b", "-B"].includes(rest[0] ?? "")) return "management";
+  // 日志排查会在指定的 Git 目录列出引用；只接收引用过滤条件和明确的展示选项。
+  if (action === "for-each-ref")
+    return options.every(arg => !arg.startsWith("-") || /^--(?:format|sort)=.+$|^--count=\d+$/.test(arg)) ? "read_only" : "unknown";
   if (action === "branch") {
     // -v/-vv 和 -a/-r 的组合只展示分支。名称参数只有显式 --list 时才是过滤条件。
     const listing = options.includes("--list") || options.includes("-l");
@@ -38,9 +41,9 @@ function gitCommand(args: string[]): CommandClass {
 }
 
 /** 这里只核对少量已知能力与危险选项；未知程序、表达式和执行扩展仍交修改准备检查。 */
-export function commandCapability(words: string[], dialect: ShellDialect): CommandClass {
+export function commandCapability(words: ShellWord[], dialect: ShellDialect): CommandClass {
   if (!words[0]) return "unknown";
-  const name = programName(words[0]), args = words.slice(1);
+  const name = programName(words[0].value), args = words.slice(1).map(word => word.value);
   // 参数引用不会改变选项含义，只有 -- 才能结束选项解析。
   const separator = args.indexOf("--"), options = separator < 0 ? args : args.slice(0, separator);
   if (WRITE.has(name)) return "write";
@@ -52,6 +55,15 @@ export function commandCapability(words: string[], dialect: ShellDialect): Comma
   }
   if (["node", "npm", "pnpm", "yarn", "git"].includes(name) && ["--version", "-v"].includes(args[0] ?? "")) return "read_only";
   if (name === "git") return gitCommand(args);
+  // 目录用量统计与把归档成员打印到 stdout 均无须写入任务；其他解压模式仍交给写入检查。
+  if (dialect === "posix" && name === "du")
+    return options.every(arg => !arg.startsWith("-") || /^-[ashkmx]+$/.test(arg)) ? "read_only" : "unknown";
+  if (dialect === "posix" && name === "unzip") {
+    const operands = words.slice(2);
+    return args[0] === "-p" && operands.length > 0 && operands.every(word =>
+      word.value.length > 0 && !word.value.startsWith("-") && !word.unquotedGlob)
+      ? "read_only" : "unknown";
+  }
   if (name === "rg" && options.some(arg => /^(?:--pre|--pre-glob|--hostname-bin)(?:=|$)/.test(arg))) return "unknown";
   if (READ.has(name)) return "read_only";
   if (dialect === "powershell" && POWERSHELL_READ.has(name)) return "read_only";

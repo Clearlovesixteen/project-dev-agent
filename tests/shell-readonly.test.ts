@@ -5,6 +5,24 @@ import { shellWritePaths, writeKind } from "../src/hooks/tool-policy.js";
 const kind = (command: string, windows = false) => writeKind({ hook_event_name: "PreToolUse", session_id: "readonly-test",
   cwd: windows ? "C:\\work\\sample" : "/work/sample", tool_name: "Bash", tool_input: { command, shell: windows ? "pwsh.exe" : "bash" } });
 
+test("统计目录大小和读取归档成员允许直接执行，解压落盘仍检查", () => {
+  for (const command of ["du -sh dist public", "du -sh -- dist", "unzip -p trace.zip '*.trace'", "unzip -p trace.zip 'test.trace' | head -20"])
+    assert.equal(kind(command), undefined, command);
+  for (const command of ["unzip trace.zip", "unzip -p trace.zip -d dist", "unzip -p trace.zip other > trace.txt",
+    "unzip -p trace.zip ''*.trace", "du -sh dist && touch stamp"])
+    assert.equal(kind(command), "shell", command);
+});
+
+test("搜索多个静态文件和列出 Git 引用允许直接读取，仍检查组合命令", () => {
+  for (const command of ["sed -n '196,229p' server/index.ts && rg -n 'order|price' server/{index,work-orders}.ts",
+    "rg --files src/{api,views} | head -20", "git --git-dir=.data/repo.git for-each-ref '--format=%(refname)' refs/heads/"])
+    assert.equal(kind(command), undefined, command);
+  for (const command of ["rg order server/{index,work-orders}.ts && touch stamp", "rg order src/{api,$dir}",
+    "rg order src/{api,-f}", "rg --pre=node order src/{api,views}", "{ rg order src; }",
+    "unzip -p trace.zip src/{api,views}", "git for-each-ref --format=%s --output=refs.txt"])
+    assert.equal(kind(command), "shell", command);
+});
+
 test("只读搜索的引号内正则与字符不是 shell 控制操作", async t => {
   for (const command of [
     'rg -n "loadDetails|invoke" src', "rg -n 'loadDetails|invoke' src",

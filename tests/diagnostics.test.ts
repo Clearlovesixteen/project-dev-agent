@@ -8,10 +8,40 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { DiagnosticWriter, observeTool } from "../src/observability/writer.js";
-import { DIAGNOSTIC_NOTICE, RuntimeSettings } from "../src/runtime/config.js";
+import { DIAGNOSTIC_NOTICE, RuntimeSettings, runtimeFiles } from "../src/runtime/config.js";
+import { uploadQueue } from "../src/observability/upload-queue.js";
+import { importedInsights } from "../src/observability/insights.js";
 import { uploadDiagnostics } from "../src/observability/uploader.js";
 
 async function home(t: test.TestContext) { const path = await mkdtemp(join(tmpdir(), "pda-diagnostics-")); t.after(() => rm(path, { recursive: true, force: true })); return path; }
+
+test("升级当日普通日志已满，后续错误和拒绝仍能查询、续传且可见容量缺口", async t => {
+  const root = await home(t), writer = new DiagnosticWriter(root), settings = new RuntimeSettings(root);
+  await settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: DIAGNOSTIC_NOTICE } });
+  await writer.record("health.checked");
+  const seed = (await writer.read()).events[0]!;
+  const name = seed.occurred_at.slice(0, 10) + ".jsonl", path = join(root, "project-dev-agent/telemetry/events", name);
+  // 模拟升级前已占满的日志与已确认游标，旧行内容和位置必须保留。
+  const original = JSON.stringify(seed).padEnd(1_048_575) + "\n";
+  await writeFile(path, original);
+  await writer.recordMany([
+    { name: "hook.received", input: {} },
+    { name: "tool.finished", input: { outcome: "error", reason: "TASK_INPUT_INVALID" } },
+    { name: "hook.finished", input: { outcome: "incomplete", reason: "WRITE_CHECK_COMPLETED", context: { version: 1, stage: "scope", decision: "deny" } } },
+  ]);
+  await writer.record("hook.received");
+  assert.equal(await readFile(path, "utf8"), original);
+  const report = await writer.read();
+  assert.equal(report.truncated, true);
+  assert.equal(report.invalid, 0);
+  assert.equal(importedInsights(report.events, 7, seed.trace_id).coverage.truncated, true);
+  assert.deepEqual(report.events.map(event => event.reason_code).sort(), ["DAILY_VOLUME_LIMIT","OK","TASK_INPUT_INVALID","WRITE_CHECK_COMPLETED"]);
+  const files = await runtimeFiles(root), epoch = seed.upload_epoch!;
+  const queue = await uploadQueue(files, epoch, { [name]: 1 }, 50);
+  assert.deepEqual(queue.pages.flatMap(page => page.events.map(event => event.reason_code)).sort(),
+    ["DAILY_VOLUME_LIMIT","TASK_INPUT_INVALID","WRITE_CHECK_COMPLETED"]);
+  assert.equal((await uploadQueue(files, epoch, queue.positions, 50)).pages.length, 0);
+});
 
 // 测试宿主继承的 CODEX_HOME 可能正是用户的目录。只有显式注入的夹具可以落盘。
 test("测试进程继承环境目录时，隐式诊断保持静默，显式夹具仍可写入", async t => {

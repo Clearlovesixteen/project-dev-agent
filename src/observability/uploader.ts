@@ -69,11 +69,13 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
       return current.local && current.upload && current.notice_version === DIAGNOSTIC_NOTICE
         && current.upload_epoch === diagnostics.upload_epoch && usesPublishedCollector(current);
     };
+    let lastPageMs = 0;
     for (const [pageIndex, page] of queue.pages.entries()) {
       if (!await unchanged()) return { state: "configuration_changed", sent };
       const started = performance.now(), remaining = deadline - started;
       // 不在耗尽总预算时启动下一批，避免积压清理占用更长宿主时间。
-      if (remaining < 100) return { state: "pending", sent, invalid: queue.invalid };
+      // 用刚确认的往返耗时判断下一页能否完成。预算不足只续传，不给正常慢连接记退避故障。
+      if (remaining < Math.max(100, lastPageMs)) return { state: "pending", sent, invalid: queue.invalid };
       const batch = page.events;
       const batchId = createHash("sha256").update(JSON.stringify(batch)).digest("hex");
       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), remaining);
@@ -114,6 +116,7 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
         return { state: "unavailable", sent };
       } finally { clearTimeout(timer); }
       if (!await unchanged()) return { state: "configuration_changed", sent };
+      lastPageMs = performance.now() - started;
       positions = page.positions; failures = 0;
       await save({ epoch: diagnostics.upload_epoch, positions, failures: 0, next_attempt: 0, last_error: null, last_failed_at: null });
     }

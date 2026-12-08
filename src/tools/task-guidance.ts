@@ -62,7 +62,8 @@ export function domainGuidance(name: string, code: string, message: string, fact
   if (facts.reference_issues) key = "references";
   if (code === "IMPLEMENTATION_BASIS_REVIEW_REQUIRED" && facts.acceptance_ids) key = "reopen";
   if (code === "UNMERGED_CHANGES") key = name === "task_open" ? "mergeOpen" : "mergeUpdate";
-  const [action, tool, instruction] = key ? actions[key] : ["review_error", null, message];
+  const [action, tool, defaultInstruction] = key ? actions[key] : ["review_error", null, message];
+  const instruction = key === "sources" && facts.field === "quote" ? message : defaultInstruction;
   const retryTool = key === "references" || key === "sources" || key === "namedCheck" ? name : tool;
   const issueValues = facts.issues;
   const issues = Array.isArray(issueValues)

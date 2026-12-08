@@ -7,7 +7,9 @@ export const ValidationPlanInputSchema = z.object({
     command: z.string().min(1).max(1024).regex(/^[a-zA-Z0-9_./:-]+$/),
     args: z.array(z.string().max(2000).refine(value => !value.includes("\0"))).max(40),
     cwd: z.union([z.literal("."), RelativePathSchema]).default("."),
-    timeout_ms: z.number().int().min(100).max(120_000).default(60_000),
+    // 长构建和端到端测试可显式申请十分钟；省略时仍只等待一分钟，执行器沿用记录的实际值。
+    timeout_ms: z.number().int().min(100).max(600_000).default(60_000)
+      .describe("单项检查超时毫秒数，常规检查省略，默认 60000。慢构建或端到端测试可指定 100 至 600000。"),
     acceptance_ids: z.array(IdSchema).min(1).max(100),
     source_paths: z.array(RelativePathSchema).max(10).default([]),
     behavior_report: z.literal("node-test").optional().describe("仅用于 node --test 加明确的 .js/.mjs/.cjs 文件以采集命名场景。pnpm/tsx 等普通检查省略此字段。"),

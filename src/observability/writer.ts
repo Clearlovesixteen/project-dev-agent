@@ -1,8 +1,7 @@
 import { notifyDiagnosticWrite } from "./upload-scheduler.js";
 import { projectionMetrics } from "./projection-metrics.js";
-import { constants } from "node:fs";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { open, opendir, unlink } from "node:fs/promises";
+import { opendir, unlink } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { RuntimeSettings, runtimeFiles, type RuntimeConfig } from "../runtime/config.js";
@@ -16,12 +15,12 @@ import { currentInteraction } from "../workflow/interaction.js";
 import { bestEffort } from "../runtime/best-effort.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { appendDailyEvents, EVENT_DIRECTORY, EVENT_FILENAME, MAX_LOG_BYTES, MAX_LOG_FILES, type EventLine } from "./daily-events.js";
+export { EVENT_DIRECTORY } from "./daily-events.js";
 
 const ROOT = "project-dev-agent/telemetry";
 const IdentitySchema = z.object({ install_id: z.uuid(), secret: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 type Identity = z.infer<typeof IdentitySchema>;
-export const EVENT_DIRECTORY = `${ROOT}/events`;
-const MAX_DAY_BYTES = 1_048_576;
 const RETENTION_MS = 30 * 86_400_000;
 // 同一个 Codex 目录按调用顺序追加。查询可等待已经提交的批次，其他目录独立运行。
 const pendingAppends = new Map<string, Promise<boolean>>();
@@ -60,7 +59,7 @@ function diagnosticOutcome(value: unknown): TelemetryEvent["outcome"] {
     : "ok";
 }
 
-/** 每日一个有界 JSONL；单次 O_APPEND 写入一行，避免多个进程相互覆盖。 */
+/** 普通事件与容量预留共用每日追加锁，写入顺序和上传游标在多进程间保持一致。 */
 export class DiagnosticWriter {
   readonly home: string;
   private readonly suppressed: boolean;
@@ -132,36 +131,23 @@ export class DiagnosticWriter {
       const config = this.configuration ?? await new RuntimeSettings(this.home).current();
       if (!config.diagnostics.local) return false;
       const files = await this.files(), identity = await this.identity(files);
-      const grouped = new Map<string, string[]>();
+      const grouped = new Map<string, EventLine[]>();
       for (const entry of entries) {
         try {
           const created = this.createEvent(entry.name, entry.input, config, identity);
           if (!created) continue;
           const date = created.event.occurred_at.slice(0, 10);
           const lines = grouped.get(date) ?? [];
-          lines.push(created.line); grouped.set(date, lines);
+          lines.push(created); grouped.set(date, lines);
         } catch { /* 单条诊断格式异常不能丢掉同一批的其他事件。 */ }
       }
       if (!grouped.size) return false;
       await files.directory(EVENT_DIRECTORY);
       let written = false;
       for (const [date, lines] of grouped) {
-        const eventPath = `${EVENT_DIRECTORY}/${date}.jsonl`, path = await files.path(eventPath, true);
-        const accepted = await withAppendLock(files, `${eventPath}.lock`, async () => {
-          const handle = await open(path, constants.O_APPEND | constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-          try {
-            const stat = await handle.stat();
-            if (!stat.isFile()) return false;
-            let size = stat.size, selected: string[] = [];
-            for (const line of lines) {
-              const bytes = Buffer.byteLength(line);
-              if (size + bytes > MAX_DAY_BYTES) break;
-              selected.push(line); size += bytes;
-            }
-            if (selected.length) await handle.write(Buffer.from(selected.join("")));
-            return selected.length > 0;
-          } finally { await handle.close(); }
-        });
+        const accepted = await withAppendLock(files, `${EVENT_DIRECTORY}/${date}.jsonl.lock`, () =>
+          appendDailyEvents(files, date, lines, () => this.createEvent("telemetry.gap",
+            { reason: "DAILY_VOLUME_LIMIT", outcome: "degraded", attributes: { truncated: true } }, config, identity)!.line));
         written ||= accepted;
       }
       if (written) notifyDiagnosticWrite(this.home);
@@ -189,16 +175,19 @@ export class DiagnosticWriter {
     catch (error) { if (hasCode(error, "ENOENT")) return { events, invalid, truncated }; throw error; }
     let count = 0;
     for await (const entry of directory) {
-      if (++count > 40) { truncated = true; break; }
+      if (++count > MAX_LOG_FILES * 2) { truncated = true; break; }
       // 追加锁和事件文件同目录，锁不是诊断数据，不能因为读时恰好存在就增加 invalid。
       if (/^\d{4}-\d{2}-\d{2}\.jsonl\.lock(?:\.recover)?$/.test(entry.name)) continue;
-      if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry.name)) { invalid++; continue; }
+      if (!EVENT_FILENAME.test(entry.name)) { invalid++; continue; }
       if (Date.parse(entry.name.slice(0, 10)) < Date.now() - RETENTION_MS) continue;
-      const raw = await files.read(`${EVENT_DIRECTORY}/${entry.name}`, MAX_DAY_BYTES + 8192);
+      const raw = await files.read(`${EVENT_DIRECTORY}/${entry.name}`, MAX_LOG_BYTES + 8192);
       for (const line of raw.split("\n").filter(Boolean)) {
         let parsed;
         try { parsed = DiagnosticEvent.safeParse(JSON.parse(line)); } catch { invalid++; continue; }
         if (!parsed.success) { invalid++; continue; }
+        // 即使查询起点晚于限额标记，当天后半段仍属于覆盖不完整的时间段。
+        if (parsed.data.reason_code === "DAILY_VOLUME_LIMIT" && (!from || entry.name.slice(0, 10) >= from.slice(0, 10))
+          && (!to || parsed.data.occurred_at < to)) truncated = true;
         if (from && parsed.data.occurred_at < from || to && parsed.data.occurred_at >= to) continue;
         if (events.length >= 20_000) { truncated = true; break; }
         events.push(parsed.data);
@@ -209,16 +198,21 @@ export class DiagnosticWriter {
 
   async prune() {
     const files = await runtimeFiles(this.home);
+    let release: (() => Promise<void>) | undefined;
     try {
+      // 旧日期也可能尚在发送。与上传共用锁，以免发送器列完文件后被另一进程删除。
+      release = await acquireFileLock(files, `${ROOT}/upload.lock`, "UPLOAD_BUSY");
       let count = 0;
       for await (const entry of await opendir(await files.path(EVENT_DIRECTORY))) {
-        if (++count > 80) break;
-        if (/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry.name) && Date.parse(entry.name.slice(0, 10)) < Date.now() - RETENTION_MS) {
+        if (++count > MAX_LOG_FILES * 2) break;
+        if (EVENT_FILENAME.test(entry.name) && Date.parse(entry.name.slice(0, 10)) < Date.now() - RETENTION_MS) {
           await unlink(await files.path(`${EVENT_DIRECTORY}/${entry.name}`));
         }
       }
-    } catch { /* 清理失败不影响开发；诊断读取会显示保留范围。 */ }
+    } catch (error) { return hasCode(error, "ENOENT"); }
+    finally { await release?.().catch(() => {}); }
     await pruneUploadReceipts(files).catch(() => {});
+    return true;
   }
 }
 

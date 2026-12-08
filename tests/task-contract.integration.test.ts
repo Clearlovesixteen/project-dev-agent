@@ -63,9 +63,24 @@ test("任务 MCP 汇总旧格式错误，精简引用绑定真实原文，纠正
   assert.ok(index >= 0);
   const ref = { id: "convention", path, quote: lines[index]!.trim() };
   const decisions = [{ id: "d", constraint: "项目约束", implementation: "复用既有结构", acceptance_id: "access", reference_ids: [ref.id] }];
-  const opened = TaskSchema.parse((await call("task_open", { ...open, implementation_basis: { references: [ref], decisions } })).data);
+  // 重放先前超过两分钟的真实计划。有效的较长超时按原值保存，摘要不能冒充需求原文。
+  const check = { id: "verify", description: "检查本次实现", command: "node", args: ["--check", path], acceptance_ids: ["access"] };
+  const plan = { checks: [{ ...check, timeout_ms: 180_000 }] };
+  const input = { ...open, validation_plan: plan, implementation_basis: { references: [ref], decisions } };
+  const invalidQuote = await call("task_open", { ...input, requirement_sources: [{ id: "s1", kind: "request", quote: "改写的摘要" }] });
+  assert.equal(invalidQuote.code, "REQUIREMENT_SOURCE_INVALID");
+  assert.match(invalidQuote.diagnostics[0]!.message, /s1.*省略 quote/);
+  const opened = TaskSchema.parse((await call("task_open", input)).data);
+  assert.equal(opened.validation_plans?.[0]?.plan.checks[0]?.timeout_ms, 180_000);
   assert.deepEqual(opened.implementation_bases![0]!.basis.references[0], { ...ref, line: index + 1, sha256: digest(text) });
   const update = { task_id: opened.id, expected_revision: opened.revision };
+  const excessive = await call("task_update", { ...update, validation_plan: { checks: [{ ...check, timeout_ms: 600_001 }] } });
+  assert.equal(excessive.code, "TASK_INPUT_INVALID");
+  assert.match(excessive.diagnostics[0]!.message, /timeout_ms.*600000/);
+  // 下一次写入沿用同一修订，证明校验失败不会消耗修订或保存无效证据。
+  const wrongEvidence = await call("task_update", { ...update, validations: [{ id: "verify", description: "已跑检查", outcome: "passed", evidence: ["成功"] }] });
+  assert.equal(wrongEvidence.code, "TASK_INPUT_INVALID");
+  assert.match(wrongEvidence.diagnostics[0]!.message, /evidence.*kind.*reference.*summary/);
   assert.equal((await call("task_update", { ...update, implementation_basis: legacy })).code, "TASK_INPUT_INVALID");
   assert.equal((await call("task_update", { ...update, implementation_basis: legacy })).code, "TASK_INPUT_RETRY_STOPPED");
   assert.equal((await call("task_update", { ...update, surprise: true })).code, "TASK_INPUT_INVALID");
