@@ -290,7 +290,7 @@ export function createServer(
     "task_update",
     {
       description:
-        "使用最新修订号更新任务，集合完整替换且保留旧 ID。business_deltas 追加规则草案；business_plan 将需求原文、规则、关联位置的处置和命名测试连到验收，编码前保存。validation_plan 保存真实检查计划。修订依据或计划时，相关验收先重开为 pending。需求组和工作树归属在 task_open 时确定，task_update 不允许事后改组；同组任务关闭只更新子任务状态，不自动合并业务模型。复核前保存 task_check.review_snapshot，复核旧完成项另传 reviewed_ids。停止用 aborted 和原因。",
+        "使用最新修订号更新任务，集合完整替换且保留旧 ID。business_deltas 追加规则草案，business_plan 在编码前保存需求原文、规则、关联位置和命名测试。已有实现且缺少首次计划时，在原任务单独提交 business_plan_recovery 与当前 review_snapshot。validation_plan 保存真实检查计划。修订实施依据或开工计划前，相关验收先重开为 pending。需求组和工作树归属在 task_open 时确定。同组任务关闭只更新子任务状态。复核旧完成项另传 reviewed_ids。停止用 aborted 和原因。",
       inputSchema: TaskUpdateInputSchema.extend(taskScope),
       annotations: {
         readOnlyHint: false,

@@ -5,13 +5,13 @@ const actions = {
   run: ["run_validation", "terminal", "在当前工作树执行已保存计划中的 validation run，再使用与当前快照一致的结果。"],
   plan: ["record_validation_plan", "task_update", "在当前任务保存对应的真实检查计划。"],
   businessPlan: ["record_business_plan", "task_update", "读取 task_check 返回的业务计划问题，在当前任务补充业务规则、影响范围、代码绑定和命名场景，再重新执行 task_check。"],
-  businessPlanLate: ["review_late_business_plan", null, "首次业务计划不能在本轮修改之后补交。保留已有改动和任务记录，先核对修改与开工基线，并由开发者决定如何恢复开工顺序；不得自动回滚、丢弃任务或重复提交同一计划。"],
+  businessPlanLate: ["review_late_business_plan", "task_update", "完整 task_check 取得当前 review_snapshot，按原任务的需求、实际差异和验收核对各场景的命名测试。运行保存的检查，再单独提交 business_plan_recovery 和该快照。保留原任务、基线和验证记录。"],
   assessment: ["record_business_assessment", "task_update", "读取当前任务的业务影响和验收范围，在 task_update 中提交 business_assessment；保存后重新核验受影响的验收项。"],
   delta: ["review_business_delta", "project_model_apply", "读取当前任务的业务模型草案、场景和验证结果，补齐 project_model_apply 所需的当前代码依据；绑定未确认前不要重复提交同一草案。"],
   deltaDraft: ["repair_business_delta", "task_update", "先读取当前任务的草案、需求来源和关联验收，用 task_update 单独保存 business_deltas，不要同时关闭任务。场景不足时补齐并关联验收；来源过期时用 supersedes_id 追加有当前依据的修订草案。草案保存并验收后再执行 project_model_apply。"],
   modelBinding: ["refresh_model_bindings", "project_context", "在当前工作树重新读取受影响符号和代码原文，确认唯一声明后再提交业务模型或草案回写。"],
   validationSource: ["repair_validation_plan", "task_update", "读取项目实际脚本和配置，修正 validation_plan 的 source_paths、cwd 或命令后重新保存计划。"],
-  namedCheck: ["repair_behavior_check", "task_update", "按 check_id 检查 behavior_report。需要命名场景的检查使用 node --test 加明确的 JS 测试文件。现有包脚本可同时作为普通检查，命名场景须保留有效的测试映射。"],
+  namedCheck: ["repair_behavior_check", "task_update", "按 check_id 核对 behavior_report。Node Test 使用 node --test 加 JS 文件，Playwright 使用 node node_modules/@playwright/test/cli.js test 加具体测试文件。现有包脚本可保留为普通检查。"],
   inputScenario: ["bind_input_scenario", "task_update", "按 input_id 核对业务要求，在 business_plan.scenarios 中用该条目的验收 ID 关联真实测试名称与检查 ID。"],
   sharedScope: ["repair_shared_scope", "task_update", "核对模型绑定的具体符号及 protected_paths。移除重复的整文件辅助授权，保留关联核对，并核对 expanded_paths 中已经发生的修改。"],
   priorScope: ["review_existing_changes", null, "逐项核对 expanded_paths 与上次保存的计划。已有改动保留在原范围内；如确需扩大范围，请开发者确认后续独立变更的边界。"],
@@ -36,6 +36,7 @@ const byCode: Record<string, keyof typeof actions> = {
   BUSINESS_TEST_ADAPTER_COMMAND: "namedCheck", BUSINESS_INPUT_SCENARIO: "inputScenario",
   BUSINESS_PLAN_SHARED_SCOPE: "sharedScope", BUSINESS_PLAN_RETROACTIVE_SCOPE: "priorScope",
   BUSINESS_PLAN_REQUIRED: "businessPlan", BUSINESS_PLAN_INCOMPLETE: "businessPlan",
+  BUSINESS_PLAN_RECOVERY_REQUIRED: "businessPlanLate", BUSINESS_RECOVERY_EVIDENCE_REQUIRED: "businessPlanLate",
   BUSINESS_PLAN_INPUT_PENDING: "businessPlan", BUSINESS_SCENARIO_REQUIRED: "businessPlan",
   BUSINESS_BOUNDARY_VIOLATION: "businessPlan", BUSINESS_PLAN_LATE: "businessPlanLate",
   BUSINESS_PLAN_SCENARIO: "businessPlan", BUSINESS_PLAN_SCENARIO_COVERAGE: "businessPlan",
@@ -63,7 +64,7 @@ export function domainGuidance(name: string, code: string, message: string, fact
   if (code === "IMPLEMENTATION_BASIS_REVIEW_REQUIRED" && facts.acceptance_ids) key = "reopen";
   if (code === "UNMERGED_CHANGES") key = name === "task_open" ? "mergeOpen" : "mergeUpdate";
   const [action, tool, defaultInstruction] = key ? actions[key] : ["review_error", null, message];
-  const instruction = key === "sources" && facts.field === "quote" ? message : defaultInstruction;
+  const instruction = code === "BUSINESS_RECOVERY_EVIDENCE_REQUIRED" ? message : key === "sources" && facts.field === "quote" ? message : defaultInstruction;
   const retryTool = key === "references" || key === "sources" || key === "namedCheck" ? name : tool;
   const issueValues = facts.issues;
   const issues = Array.isArray(issueValues)

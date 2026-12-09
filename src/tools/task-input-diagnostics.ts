@@ -63,7 +63,7 @@ export function independentPlanIssues(raw: unknown) {
     if (parsed.success) for (const [index, check] of parsed.data.checks.entries()) {
       if (check.behavior_report && !supportsBehaviorCommand(check)) issues.push({ code: "BUSINESS_TEST_ADAPTER_COMMAND",
         field: "validation_plan.checks[" + index + "].behavior_report", id: check.id,
-        hint: "命名场景使用 node --test 和明确的 .js/.mjs/.cjs 文件。包脚本可保留为普通检查，场景仍须另有可核验的命名测试。" });
+        hint: "命名场景使用 node --test 加 JS 文件，或 node node_modules/@playwright/test/cli.js test 加具体测试文件。包脚本可保留为普通检查。" });
     }
   }
   if (boundedRows(input.business_plan, "input_items") && boundedRows(input.business_plan, "scenarios")) {

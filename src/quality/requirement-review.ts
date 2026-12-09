@@ -274,6 +274,7 @@ export async function requirementReview(binding: WorktreeBinding, task: Task) {
 export async function businessAssessmentReview(
   binding: WorktreeBinding,
   task: Task,
+  reviewedBases?: ReadonlySet<string>,
 ) {
   if (!task.development_policy) return { state: "legacy", required: false };
   const active = (task.business_deltas ?? []).filter(
@@ -307,6 +308,7 @@ export async function businessAssessmentReview(
   return {
     state: assessment.model_ids.every((id) =>
       all.some((model) => model.id === id && model.schema_version !== 1)
+        || reviewedBases?.has(id)
         || active.some(delta => delta.input.model_id === id && !!delta.input.new_model),
     )
       ? "checked"
@@ -318,6 +320,7 @@ export async function businessAssessmentReview(
 export async function assertRequirementReview(
   binding: WorktreeBinding,
   task: Task,
+  reviewedBases?: ReadonlySet<string>,
 ) {
   const requirements = await requirementReview(binding, task);
   if (requirements.required && requirements.state !== "checked")
@@ -325,7 +328,7 @@ export async function assertRequirementReview(
       "REQUIREMENT_ACCEPTANCE_REQUIRED",
       "需求、接口及原型来源须逐项绑定并在当前版本核验，缺失来源不能宣称完成",
     );
-  const business = await businessAssessmentReview(binding, task);
+  const business = await businessAssessmentReview(binding, task, reviewedBases);
   if (business.required && business.state !== "checked")
     throw new AppError(
       "BUSINESS_ASSESSMENT_REQUIRED",

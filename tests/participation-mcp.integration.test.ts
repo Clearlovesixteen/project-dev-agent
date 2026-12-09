@@ -61,6 +61,26 @@ async function prepareAuthWrite(s: Awaited<ReturnType<typeof setup>>, project = 
 const patchFor = (...paths: string[]) => "*** Begin Patch\n" + paths.map(path => `*** Update File: ${path}\n@@\n+// 已计划的认证说明`).join("\n") + "\n*** End Patch";
 const denied = (result: Record<string, unknown>) => (result.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision === "deny";
 
+test("声明变更的任务在首写前获得计划提示，有历史实现时切换到原任务复核", async t => {
+  const s = await setup(t);
+  await prepareAuthWrite(s);
+  const store = new TaskStore(s.fixture.path), task = (await store.active())!;
+  await s.call("task_update", { task_id: task.id, expected_revision: task.revision,
+    business_assessment: { state: "changed", reason: "认证边界将发生变化，需要核对原业务规则", model_ids: [], delta_ids: [] } });
+  const edit = () => s.hook({ hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_use_id: "business-write", tool_input: { patch: patchFor("src/auth.js") } });
+  const early = await edit();
+  assert.equal(denied(early), true);
+  assert.match(JSON.stringify(early), /task_update\.business_plan\b/);
+  // 模拟从旧会话接手时已发生的实现，不能再建议原样补录开工计划。
+  const path = join(s.fixture.path, "src/auth.js");
+  await writeFile(path, (await readFile(path, "utf8")) + "\n// 旧会话已经修改实现\n");
+  const late = await edit();
+  assert.equal(denied(late), true);
+  assert.match(JSON.stringify(late), /business_plan_recovery/);
+  const review = await s.call("task_check", { task_id: task.id });
+  assert.ok((review.data as any).recovery_actions.some((item: { action: string }) => item.action === "review_late_business_plan"));
+});
+
 test("查看有歧义的无关模型和符号详情后，当前任务的已查实依据仍可用于写入", async t => {
   const s = await setup(t);
   const binding = await bindWorktree(s.fixture.path);

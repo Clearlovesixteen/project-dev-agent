@@ -35,13 +35,15 @@ const hookResult = await build({
 });
 await build({ absWorkingDir: root, entryPoints: ["src/quality/behavior-reporter.ts"],
   outfile: join(runtimeBuild, "behavior-reporter.mjs"), bundle: true, platform: "node", target: `node${runtimeNodeMinimum}`, format: "esm", minify: true, sourcemap: false });
+await build({ absWorkingDir: root, entryPoints: ["src/quality/playwright-reporter.ts"],
+  outfile: join(runtimeBuild, "playwright-reporter.mjs"), bundle: true, platform: "node", target: `node${runtimeNodeMinimum}`, format: "esm", minify: true, sourcemap: false });
 const symbolResult = await build({ absWorkingDir: root, entryPoints: ["src/understanding/symbol-index.ts"],
   outfile: join(runtimeBuild, "symbol-index.mjs"), bundle: true, platform: "node", target: `node${runtimeNodeMinimum}`, format: "esm",
   minify: true, sourcemap: false, legalComments: "eof", metafile: true });
 
 // Git marketplace 的 partial clone 会在 checkout 时逐个取回运行时大文件。
 // 将运行资产合并为一个 gzip tar，保留原有入口路径，由启动器按版本解压并校验。
-const runtimeNames = ["cli.mjs", "hooks.mjs", "symbol-index.mjs", "behavior-reporter.mjs"];
+const runtimeNames = ["cli.mjs", "hooks.mjs", "symbol-index.mjs", "behavior-reporter.mjs", "playwright-reporter.mjs"];
 const runtimeBuffers = await Promise.all(runtimeNames.map(async name => ({
   name,
   data: await readFile(join(runtimeBuild, name)),

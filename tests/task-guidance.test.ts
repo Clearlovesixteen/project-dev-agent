@@ -49,8 +49,8 @@ test("草案修复与模型回写按调用阶段给出恢复动作", () => {
 test("不可直接重试的计划错误保留现状并说明限制", () => {
   const late = domainGuidance("task_update", "BUSINESS_PLAN_LATE", "已经修改代码", {});
   assert.equal(late.action, "review_late_business_plan");
-  assert.equal(late.tool, undefined);
-  assert.match(late.instruction, /不得自动回滚/);
+  assert.equal(late.tool, "task_update");
+  assert.match(late.instruction, /business_plan_recovery/);
   const limit = domainGuidance("task_update", "VALIDATION_PLAN_LIMIT", "已达修订上限", {});
   assert.equal(limit.action, "review_validation_plan_limit");
   assert.equal(limit.tool, undefined);

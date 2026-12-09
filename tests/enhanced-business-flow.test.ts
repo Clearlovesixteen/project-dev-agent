@@ -22,6 +22,7 @@ import type { BusinessPlan } from "../src/quality/business-plan-contracts.js";
 import { createGitFixture } from "./helpers/create-git-fixture.js";
 import { withImplementationBasis } from "./helpers/implementation-basis.js";
 import { compactTaskReceipt } from "../src/tools/task-receipt.js";
+import { reviewRecoveryBoundary } from "../src/quality/business-recovery-boundary.js";
 
 const ruleId = "sync-permission", modelId = "purchase-sync", deltaId = "requested-sync";
 const policyFile = "src/purchase-policy.mjs", consumerFile = "src/purchase-list.mjs", testFile = "test/purchase-sync.test.mjs";
@@ -60,9 +61,10 @@ test('详情保持可读', () => assert.equal(detail(), 'details'));
 `;
 }
 
-for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "changed"] as const) test(`${mode.toUpperCase()} 贯通原文、范围、真实场景和模型回写`, async t => interactionStorage.run({ session_id: "business-flow-owner" }, async () => {
+for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "changed", "recovery", "recovery-sdd"] as const) test(`${mode.toUpperCase()} 贯通原文、范围、真实场景和模型回写`, async t => interactionStorage.run({ session_id: "business-flow-owner" }, async () => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
-  const input = (mode === "sdd" || mode === "partial") ? "sdd" : "prd";
+  const recovering = mode === "recovery" || mode === "recovery-sdd";
+  const input = (mode === "sdd" || mode === "partial" || mode === "recovery-sdd") ? "sdd" : "prd";
   let root = fixture.path;
   if (mode === "deleted") {
     root = join(fixture.root, "temporary-development");
@@ -92,7 +94,8 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
     await put(consumerFile, "export { canSync } from './purchase-policy.mjs';\n");
     await understanding.scan({});
     const recorded = await understanding.record({ ...modelInfo, id: modelId, schema_version: 3, scan_id: (await readMap(files))!.scan_id,
-      revision_reason: "核对已有同步权限", related_paths: [policyFile, consumerFile], sources: [code("old", oldPolicy), code("old-detail", oldPolicy, 2)], rules: mode === "partial" ? [original, {id:"uncovered",description:"另一项独立规则",responsibility:"frontend",basis:"observed",conditions:["详情读取"],exceptions:[],source_ids:["old-detail"]}] : [original],
+      revision_reason: "核对已有同步权限", related_paths: [policyFile, consumerFile], sources: [code("old", oldPolicy), code("old-detail", oldPolicy, 2)], rules: mode === "partial" ? [original, {id:"uncovered",description:"另一项独立规则",responsibility:"frontend",basis:"observed",conditions:["详情读取"],exceptions:[],source_ids:["old-detail"],
+        bindings: [{ id: "shared-detail", path: policyFile, symbol: "detail", role: "entry", source_ids: ["old-detail"] }] }] : [original],
       relations: [{ id: "list", kind: "used_by", target_path: consumerFile, rule_ids: [ruleId], source_ids: ["old"], reason: "采购列表使用同一个同步权限入口" }] });
     assert.equal(recorded.outcome, "ok", JSON.stringify(recorded));
   }
@@ -105,7 +108,12 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
     requirement_sources: [{ id: "spec", kind: "document", path: specFile, quote: requestQuote }],
     acceptance_criteria: criteriaIds.map(id => ({ id, description: `核对 ${id}`, requirement_check: { kind: "business", source_ids: ["spec"] } })),
   });
-  let task = TaskSchema.parse((await service.open(open)).data);
+  // 复现旧任务的实际输入，明确有业务变化，但调用方没有传可选的策略标记。
+  const { business_model_policy: _policy, ...unflagged } = open;
+  if (recovering) await put("src/preexisting.js", "// 另一项工作已存在的未提交文件\n");
+  let task = TaskSchema.parse((await service.open(recovering ? { ...unflagged,
+    ...(mode === "recovery" ? { scope_paths: ["src"] } : {}),
+    business_assessment: { state: "changed", reason: "本次明确改变采购同步状态和权限规则", model_ids: [], delta_ids: [] } } : open)).data);
   const update = async (changes: object, expected = "ok") => {
     const result = await service.update({ task_id: task.id, expected_revision: task.revision, ...changes });
     assert.equal(expected === "ok" ? result.outcome : result.code, expected, JSON.stringify(result));
@@ -114,6 +122,8 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
   };
   const quality = async () => ((await service.check({ task_id: task.id })).data as any).quality;
   assert.equal((await quality()).business_plan.state, "missing");
+  // 对应翻译插件的顺序：先实施，随后登记从零建立的新模型草案。
+  if (mode === "recovery") await put(policyFile, newPolicy);
   const draft = semanticRule("spec-evidence", "intended", bound("spec-evidence", !existing));
   const delta = { id: deltaId, model_id: modelId, rule_id: ruleId, base_revision: existing ? 1 : 0,
     ...(existing ? { expected_rule_fingerprint: ruleFingerprint(original) } : { new_model: modelInfo }),
@@ -143,10 +153,105 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
     supporting_changes: [{ path: testFile, reason: "用独立命名测试核对业务场景", acceptance_ids: acceptance }],
   };
   const criteria = task.acceptance_criteria.map((item, index) => ({ ...item, business_delta_check: definitions[index]!.business_delta_check }));
-  if (existing) await update({ acceptance_criteria: criteria, business_plan: { ...plan, related_checks: [] } }, "BUSINESS_PLAN_RELATION_REQUIRED");
-  await update({ acceptance_criteria: criteria, business_plan: { ...plan, input_items: [{ ...plan.input_items[0], quote: "自行增加用户没有写的要求" }, plan.input_items[1]] } }, "BUSINESS_INPUT_QUOTE");
+  if (existing && !recovering) await update({ acceptance_criteria: criteria, business_plan: { ...plan, related_checks: [] } }, "BUSINESS_PLAN_RELATION_REQUIRED");
+  if (!recovering) await update({ acceptance_criteria: criteria, business_plan: { ...plan, input_items: [{ ...plan.input_items[0], quote: "自行增加用户没有写的要求" }, plan.input_items[1]] } }, "BUSINESS_INPUT_QUOTE");
   const changeItems = [policyFile, testFile].map((path, index) => ({ id: `modify-${index}`, action: "modify", target_path: path,
     requirement: "采购同步权限与行为验证", rationale: "改动范围来自已核对的规则与测试", sources: [{ kind: "code", reference: path }], status: "pending" }));
+  if (recovering) {
+    // 老版本已在原任务写入代码，并完成验收和普通验证；不重建任务或改写原基线。
+    await update({ acceptance_criteria: criteria, change_items: changeItems });
+    // 原需求还修改了函数以外的导入。将实际符号外差异单独复核，不能一律算入规则函数。
+    const implementation = newPolicy + (mode === "recovery" ? "import 'node:assert';\n" : "");
+    await put(policyFile, implementation);
+    const testCode = tests(existing) + (existing ? "test('旧失败限制已废止', () => assert.equal(canSync('COMPLETED', 'FAIL'), true));\n" : "");
+    await put(testFile, testCode);
+    const original = { id: task.id, head: task.baseline_head, baseline: task.workspace_baseline, created: task.created_at };
+    const review = async () => (await service.check({ task_id: task.id })).data as any;
+    const before = await review(), token = before.review_snapshot;
+    assert.ok(before.recovery_actions.some((a: any) => a.action === "review_late_business_plan" && a.tool === "task_update"));
+    assert.ok(!before.recovery_actions.some((a: any) => a.tool === "project_model_apply"));
+    assert.ok(!before.changed_paths.includes("src/preexisting.js"));
+    await update({ business_plan: plan }, "BUSINESS_PLAN_LATE");
+    const check = { id: "scenarios", description: "执行采购行为测试", command: "node", args: ["--test", testFile], acceptance_ids: criteriaIds };
+    await update({ validation_plan: { checks: [check] } });
+    const general = await runValidation(binding, task.id, check.id);
+    assert.equal(general.outcome, "ok");
+    const checked = { status: "checked", reviewed_by: "reviewer", evidence: [{ kind: "test", reference: general.data.id, summary: "原任务验收" }] };
+    await update({ review_snapshot: token, change_items: task.change_items.map(i => ({ ...i, ...checked })),
+      acceptance_criteria: task.acceptance_criteria.map(i => ({ ...i, ...checked })) });
+    const additional_paths = mode === "recovery" ? [testFile] : [];
+    assert.deepEqual(before.quality.business_plan.recovery.additional_paths, additional_paths);
+    const expectedEdits: {path: string; before_fingerprint: string; after_fingerprint: string}[] = before.quality.business_plan.recovery.supporting_edits_required;
+    assert.deepEqual(expectedEdits.map(edit => edit.path), mode === "recovery" ? [policyFile] : []);
+    const supporting_edits = expectedEdits.map(edit => ({ ...edit, reason: "已阅读函数外的依赖导入，并核对同步验收。", acceptance_ids: ["completed"] }));
+    const recovery = { additional_paths, supporting_edits, scenarios: plan.scenarios.map(({ acceptance_id, check_id, test_file, test_name }) => ({ acceptance_id, check_id, test_file, test_name })) };
+    if (existing) recovery.scenarios.push({ acceptance_id: "retired", check_id: "scenarios", test_file: testFile, test_name: "旧失败限制已废止" });
+    const submit = (expected: string, value = recovery, snapshot = token) => update({ review_snapshot: snapshot, business_plan_recovery: value }, expected);
+    await submit("REVIEW_SNAPSHOT_CHANGED", recovery, "a".repeat(64));
+    await submit("BUSINESS_RECOVERY_EVIDENCE_REQUIRED");
+    await update({ validation_plan: { checks: [{ ...check, behavior_report: "node-test" }] } });
+    const named = await runValidation(binding, task.id, check.id);
+    assert.equal(named.outcome, "ok");
+    await update({ business_plan_recovery: recovery }, "REVIEW_SNAPSHOT_REQUIRED");
+    await update({ review_snapshot: token, business_plan_recovery: recovery, phase: "closed" }, "BUSINESS_RECOVERY_NOT_APPLICABLE");
+    await update({ review_snapshot: token, business_plan: plan }, "BUSINESS_PLAN_LATE");
+    await submit("BUSINESS_RECOVERY_EVIDENCE_REQUIRED", { ...recovery, scenarios: recovery.scenarios.slice(1) });
+    await submit("BUSINESS_RECOVERY_EVIDENCE_REQUIRED", { ...recovery, scenarios: recovery.scenarios.map((s,i) => i ? s : { ...s, test_name: "未执行的用例" }) });
+    if (additional_paths.length) await submit("BUSINESS_RECOVERY_EVIDENCE_REQUIRED", { ...recovery, additional_paths: [] });
+    if (supporting_edits.length) {
+      await submit("BUSINESS_RECOVERY_EVIDENCE_REQUIRED", { ...recovery, supporting_edits: [] });
+      await submit("BUSINESS_RECOVERY_EVIDENCE_REQUIRED", { ...recovery, supporting_edits: supporting_edits.map(edit => ({ ...edit, after_fingerprint: "0".repeat(64) })) });
+    }
+    const foreign = await interactionStorage.run({ session_id: "other" }, () => service.update({ task_id: task.id,
+      expected_revision: task.revision, review_snapshot: token, business_plan_recovery: recovery }));
+    assert.equal(foreign.code, "TASK_SESSION_MISMATCH");
+    const ok = await submit("ok");
+    const receipt = TaskSchema.parse(ok.data).business_plan_recoveries!.at(-1)!;
+    assert.equal(receipt.kind, "retrospective");
+    assert.equal(receipt.review_snapshot, token);
+    assert.deepEqual(receipt.supporting_edits, supporting_edits);
+    assert.ok(receipt.reviewed_at);
+    assert.deepEqual(new Set(receipt.scenarios.map(s => s.run_id)), new Set([named.data.id]));
+    assert.deepEqual({ id: task.id, head: task.baseline_head, baseline: task.workspace_baseline, created: task.created_at }, original);
+    assert.equal(task.business_plans?.length ?? 0, 0);
+    assert.ok(task.acceptance_criteria.every(c => c.status === "checked" && c.evidence[0]?.reference === general.data.id));
+    await submit("ok");
+    assert.equal(task.business_plan_recoveries!.length, 1);
+    assert.equal((await quality()).business_plan.state, "checked");
+    await put(policyFile, implementation + "// 入证后代码再次变化\n");
+    assert.notEqual((await quality()).business_plan.state, "checked");
+    await put(policyFile, implementation);
+    await understanding.scan({});
+    const publication = { task_id: task.id, expected_revision: task.revision, delta_id: deltaId,
+      observed_rule: semanticRule("fresh", "observed", bound("fresh")), sources: [code("fresh", implementation), code("fresh-detail", implementation, 2)] };
+    const concurrent = await Promise.all([service.applyBusiness(publication), service.applyBusiness(publication)]);
+    assert.equal(concurrent.filter(result => ["REVISION_CONFLICT", "STORE_BUSY"].includes(result.code)).length, 1, JSON.stringify(concurrent));
+    assert.equal((await service.applyBusiness(publication)).code, "REVISION_CONFLICT");
+    const applied = concurrent.find(result => result.outcome === "ok")!;
+    assert.equal(applied.outcome, "ok", JSON.stringify(applied));
+    assert.equal((applied.data as any).receipt.business_plan_recovery.fingerprint, receipt.fingerprint);
+    task = TaskSchema.parse((await review()).recorded_task);
+    if (mode === "recovery") {
+      const modelRevision = (applied.data as any).receipt.model_revision;
+      // 同一源码后续又执行测试，历史证据不能冒充最新结果，也不应因此重复发布模型。
+      const rerun = await runValidation(binding, task.id, check.id);
+      assert.equal(rerun.outcome, "ok");
+      assert.equal((await service.applyBusiness({ ...publication, expected_revision: task.revision })).code, "BUSINESS_PLAN_RECOVERY_REQUIRED");
+      await submit("ok");
+      assert.equal(task.business_plan_recoveries!.length, 2);
+      assert.equal(task.business_plan_recoveries![0]!.fingerprint, receipt.fingerprint);
+      assert.equal((await quality()).business_delta.items[0].state, "stale");
+      const refreshed = await service.applyBusiness({ ...publication, expected_revision: task.revision });
+      assert.equal(refreshed.outcome, "ok", JSON.stringify(refreshed));
+      assert.equal((refreshed.data as any).receipt.model_revision, modelRevision);
+      assert.equal((refreshed.data as any).receipt.business_plan_recovery.fingerprint, task.business_plan_recoveries![1]!.fingerprint);
+      task = TaskSchema.parse((await review()).recorded_task);
+    }
+    await update({ phase: "closed", review_snapshot: token });
+    assert.equal(task.phase, "closed");
+    assert.equal((await readProjectKnowledge(binding)).selected_models?.find(item => item.model_id === modelId)?.trust.state, "verified");
+    return;
+  }
   const savedPlan = await update({ acceptance_criteria: criteria, business_plan: plan, change_items: changeItems });
   if (mode === "sdd") {
     const receipt = compactTaskReceipt(savedPlan, true).data as { business_plan_status: string; business_plan_fingerprint: string };
@@ -216,6 +321,7 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
     assert.equal((await quality()).business_plan.boundary.state, "checked");
     await put(policyFile, newPolicy.replace("'details'", "'changed'"));
     assert.ok((await quality()).business_plan.boundary.issues.some((item: any) => item.state === "outside_symbols"));
+    if (mode === "partial") await assert.rejects(reviewRecoveryBoundary(binding, task, [policyFile]), /其他规则绑定的符号发生变化/);
     await put(policyFile, newPolicy);
   }
   await put(specFile, spec + "需求版本变化\n");

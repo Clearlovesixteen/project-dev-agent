@@ -57,7 +57,7 @@ export async function projectEvaluation(binding: WorktreeBinding) {
 }
 
 /** 仅对任务显式采用的业务场景执行关闭保护；未知关联线索不强制扩大任务范围。 */
-export async function assertBusinessAcceptance(binding: WorktreeBinding, task: Task, snapshot: string) {
+export async function assertBusinessAcceptance(binding: WorktreeBinding, task: Task, snapshot: string, allAdoptedScenarios = false) {
   if (!task.acceptance_criteria.some(item => item.business_check)) return;
   const files = new ProjectFiles(binding.root), map = await readMap(files);
   if (!map) throw new Error("绑定业务验收的任务缺少结构索引，请先扫描并复核。");
@@ -71,7 +71,12 @@ export async function assertBusinessAcceptance(binding: WorktreeBinding, task: T
     const model = visible.find(item => item.id === id);
     if (!model) throw new Error(`业务验收引用的模型不可访问：${id}`);
     const view = await materializeModel(model, evidence, visible);
-    const candidates = businessScenarios([view], task, snapshot, 400).scenarios;
+    const scenarios = businessScenarios([view], task, snapshot, 400), candidates = scenarios.scenarios;
+    if (allAdoptedScenarios) {
+      const rules = new Set(task.acceptance_criteria.filter(item => item.business_check?.model_id === id).map(item => item.business_check!.rule_id));
+      if (scenarios.truncated || candidates.some(item => rules.has(item.rule_id) && item.coverage !== "checked"))
+        throw new Error("事后复核需要完整核验所采用规则的所有业务场景。");
+    }
     for (const item of task.acceptance_criteria.filter(item => item.business_check?.model_id === id)) {
       const scenario = candidates.find(candidate => candidate.scenario_id === item.business_check!.scenario_id && candidate.rule_id === item.business_check!.rule_id);
       if (!scenario || scenario.coverage !== "checked" || item.business_check!.rule_fingerprint !== scenario.business_check.rule_fingerprint

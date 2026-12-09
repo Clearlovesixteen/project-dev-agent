@@ -409,6 +409,9 @@ export class TaskStore {
       const oldBusinessPlans = current.business_plans ?? [], nextBusinessPlans = candidate.business_plans ?? [];
       if (nextBusinessPlans.length < oldBusinessPlans.length || oldBusinessPlans.some((entry, index) => JSON.stringify(entry) !== JSON.stringify(nextBusinessPlans[index])))
         throw new AppError("IMMUTABLE_TASK_FIELD", "业务计划只能追加修订，不能覆盖历史或移除验收门槛");
+      const history = current.business_plan_recoveries ?? [], recoveries = candidate.business_plan_recoveries ?? [];
+      if (recoveries.length < history.length || history.some((record, index) => JSON.stringify(record) !== JSON.stringify(recoveries[index])))
+        throw new AppError("IMMUTABLE_TASK_FIELD", "原任务事后复核回执只能追加，不能改写或删除");
       const next = parseTask({
         ...candidate,
         revision: current.revision + 1,

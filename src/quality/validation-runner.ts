@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { Readable } from "node:stream";
 import { randomUUID, createHash } from "node:crypto";
 import { join } from "node:path";
 import { AppError } from "../domain/error.js";
@@ -49,7 +50,7 @@ export async function runValidation(
       "本任务已达100次检查运行，请缩小任务范围后继续",
     );
   const cwd = check.cwd === "." ? binding.root : await files.path(check.cwd);
-  const args = behaviorArguments(check), behavior = check.behavior_report ? new BehaviorCapture(binding.root) : undefined;
+  const args = behaviorArguments(check), behavior = check.behavior_report ? new BehaviorCapture(binding.root, check.behavior_report) : undefined;
   const businessPlanFingerprint = task.business_plans?.at(-1)?.fingerprint;
   const snapshot = await reviewSnapshot(
       binding,
@@ -103,7 +104,7 @@ export async function runValidation(
         cwd,
         shell: false,
         env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe", check.behavior_report === "playwright" ? "pipe" : "ignore"],
         detached: process.platform !== "win32",
       },
     );
@@ -142,7 +143,10 @@ export async function runValidation(
       timedOut = true;
       stop();
     }, check.timeout_ms);
-    const captureStdout = (chunk: Buffer) => { capture(chunk); behavior?.push(chunk); };
+    const captureStdout = (chunk: Buffer) => { capture(chunk); if (check.behavior_report === "node-test") behavior?.push(chunk); };
+    const reportPipe = child.stdio[3] as Readable | null;
+    const captureReport = (chunk: Buffer) => behavior?.push(chunk);
+    reportPipe?.on("data", captureReport);
     child.stdout?.on("data", captureStdout);
     child.stderr?.on("data", capture);
     child.once("error", (error) => {
@@ -156,6 +160,8 @@ export async function runValidation(
       if (hardTimer) clearTimeout(hardTimer);
       child.stdout?.removeListener("data", captureStdout);
       child.stderr?.removeListener("data", capture);
+      reportPipe?.removeListener("data", captureReport);
+      reportPipe?.destroy();
       process.removeListener("SIGINT", cancel);
       process.removeListener("SIGTERM", cancel);
       resolve({

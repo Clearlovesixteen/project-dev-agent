@@ -3,6 +3,7 @@ import { z } from "zod";
 import { AppError } from "../domain/error.js";
 import { models } from "../understanding/store.js";
 import type { Task } from "../domain/task.js";
+import { recoveredDeltaRules } from "../quality/business-recovery-contracts.js";
 import { bindWorktree, type WorktreeBinding } from "../git/baseline.js";
 import { digest } from "../knowledge/document.js";
 import { ProjectFiles, hasCode } from "../storage/project-files.js";
@@ -90,8 +91,10 @@ export async function stageModelVerification(
   review: string,
 ) {
   const plan = task.business_plans?.at(-1);
+  const recovered = recoveredDeltaRules(task, review);
   const ids = new Set([
     ...(plan?.input.rules.map((rule) => rule.model_id) ?? []),
+    ...recovered.map(delta => delta.input.model_id),
     ...task.acceptance_criteria.flatMap((item) => (item.business_check ? [item.business_check.model_id] : [])),
   ]);
   const entries: Entry[] = [];
@@ -114,7 +117,8 @@ export async function stageModelVerification(
       created: new Date().toISOString(),
       target_body: targetBody,
       target: view.selected_models?.find((item) => item.model_id === model)?.snapshot_id ?? null,
-      base: plan?.base_snapshot_ids?.find((item) => item.model_id === model)?.snapshot_id,
+      base: plan?.base_snapshot_ids?.find((item) => item.model_id === model)?.snapshot_id
+        ?? recovered.find(delta => delta.input.model_id === model)?.base_snapshot_id,
     });
     try {
       const journal = shared(binding);

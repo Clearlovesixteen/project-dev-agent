@@ -1,4 +1,6 @@
 import { prepareRequirementUpdate } from "./quality/requirement-update.js";
+import { verifyBusinessRecovery } from "./quality/business-plan-recovery.js";
+import { businessPlanRequired } from "./quality/business-plan-policy.js";
 import { validateFeedbackUpdate } from "./feedback/task-update.js";
 import {
   recordRequirementSources,
@@ -197,7 +199,11 @@ function reviewBlockers(input: {
     code: input.reuseCode, stage: "reuse", action: "review_project_reuse", tool: "task_update",
     message: "请求层复用检查未完成；先确认项目已有请求封装、调用入口和覆盖范围，再提交复用结论。",
   });
-  if (input.businessPlanCode) add({
+  if (input.businessPlanCode === "BUSINESS_PLAN_RECOVERY_REQUIRED") add({
+    code: input.businessPlanCode, stage: "business_plan", action: "review_late_business_plan", tool: "task_update",
+    message: "在原任务核对本次差异、来源和验收，执行每个业务场景对应的命名测试，再单独提交 review_snapshot 和 business_plan_recovery。",
+  });
+  else if (input.businessPlanCode) add({
     code: input.businessPlanCode, stage: "business_plan", action: "record_business_plan", tool: "task_update",
     message: "业务计划缺少原文、影响范围或命名场景映射；先补齐 business_plan，再继续验收。",
   });
@@ -210,6 +216,7 @@ function reviewBlockers(input: {
   });
   if (input.deltaCode) add({
     code: input.deltaCode, stage: "business_delta", action: "review_business_delta", tool: "project_model_apply",
+    ...(input.businessPlanCode ? { details: { blocked_by: input.businessPlanCode } } : {}),
     message: "先查看 quality.business_delta。未保存草案、来源过期或场景未完成时，先用 task_update 补齐或修订草案并验收；验收完成后用 project_model_apply 回写当前代码上的模型，不能只重复 task_update。",
   });
   // 反馈、来源验收和业务判断彼此独立，必须分别返回，不能用优先级隐藏后续阻塞。
@@ -566,6 +573,10 @@ export class TaskService {
       const request = TaskUpdateInputSchema.parse(input);
       const prior = await this.store.load(request.task_id);
       assertTaskOwner(prior);
+      // 恢复请求单独处理，先排除生命周期操作及任何同时改写待审证据的字段。
+      if (request.business_plan_recovery && (prior.phase !== "active" ||
+        Object.keys(request).some(key => !["task_id", "expected_revision", "review_snapshot", "business_plan_recovery"].includes(key))))
+        throw new AppError("BUSINESS_RECOVERY_NOT_APPLICABLE", "在活跃的原任务中单独申请事后复核。");
       // 基线失效仍允许显式中止并留下原因，但不能继续把普通更新或关闭记为有效。
       if (request.phase !== "aborted" && request.phase !== "suspended")
         await assertBaseline(this.binding, prior);
@@ -657,7 +668,7 @@ export class TaskService {
       let closureReceipt: Record<string, unknown> | undefined;
       let verifiedReviewSnapshot: string | undefined;
       const candidate = await (async (current) => {
-          if (request.phase !== "aborted") assertEnhancedModelWrites(!!request.business_plan || !!current.business_model_policy
+          if (request.phase !== "aborted") assertEnhancedModelWrites(!!request.business_plan || !!request.business_plan_recovery || !!current.business_model_policy
             || !!current.business_plans?.length || !!current.business_deltas?.some(delta => enhancedBusinessDelta(delta.input)));
           // 基于提交前读取的任务快照检查集合。最终提交仍通过修订号和追加约束
           // 防止并发更新抹去此前的验收或纠正记录。
@@ -867,12 +878,28 @@ export class TaskService {
           if (request.business_plan) {
             if (!snapshot || next.phase !== "active") throw new AppError("BUSINESS_PLAN_REQUIRED", "业务计划须在活跃任务中单独保存，不能在关闭时补写");
             const priorPlans = next.business_plans ?? [];
+            if (!priorPlans.length && snapshot.paths.length) throw new AppError("BUSINESS_PLAN_LATE", "已有实现差异，请在原任务提交当前快照的 business_plan_recovery。");
             if (priorPlans.length >= 6) throw new AppError("BUSINESS_PLAN_LIMIT", "本任务已保存六次业务计划，请缩小任务范围");
             const changedAcceptance = new Set([...request.business_plan.input_items.flatMap(item => item.acceptance_ids), ...request.business_plan.scenarios.map(item => item.acceptance_id)]);
             if (next.acceptance_criteria.some(item => changedAcceptance.has(item.id) && item.status !== "pending"))
               throw new AppError("BUSINESS_PLAN_ACCEPTANCE", "保存或修订业务计划前须重开相关验收，保存后再复核");
             const plan = await recordBusinessPlan(this.binding, next, request.business_plan, snapshot);
             next = TaskSchema.parse({ ...next, business_plans: [...priorPlans, plan] });
+          }
+          if (request.business_plan_recovery) {
+            // 先审查原任务已落盘的证据；禁止同一请求改验收、改草案或把关闭和签发合并。
+            if (!snapshot || !await businessPlanRequired(this.binding, current))
+              throw new AppError("BUSINESS_RECOVERY_NOT_APPLICABLE", "在有业务计划要求的活跃原任务中单独申请事后复核。");
+            if (!request.review_snapshot) throw new AppError("REVIEW_SNAPSHOT_REQUIRED", "事后复核须提交完整 task_check 返回的当前快照。");
+            const history = current.business_plan_recoveries ?? [];
+            const execution = await validationReview(this.binding, current, snapshot.hash, snapshot.paths);
+            const receipt = await verifyBusinessRecovery(this.binding, current, snapshot.hash, snapshot.paths, execution, request.business_plan_recovery, history.at(-1));
+            if ((await reviewSnapshot(this.binding, current.baseline_head, current.workspace_baseline)).hash !== snapshot.hash)
+              throw new AppError("REVIEW_SNAPSHOT_CHANGED", "事后复核期间工作树发生变化，请重新核对。");
+            if (receipt.fingerprint !== history.at(-1)?.fingerprint) {
+              if (history.length >= 20) throw new AppError("BUSINESS_RECOVERY_LIMIT", "原任务事后复核已达二十次，已有回执仍可查询。");
+              next = TaskSchema.parse({ ...next, business_plan_recoveries: [...history, receipt] });
+            }
           }
           const actuallyReviewed = (request.acceptance_criteria ?? [])
             .filter(
@@ -936,6 +963,7 @@ export class TaskService {
               version: VERSION, review_snapshot: snapshot.hash, repository: this.binding.repo_identity, worktree: this.binding.root,
               branch: this.binding.branch, validation_state: execution.state,
               plan_version: execution.plan_version, business_plan_state: business.state,
+              ...(business.state === "checked" && "recovery" in business && business.recovery ? { business_plan_recovery: business.recovery } : {}),
               checks: execution.checks.map(check => ({ id: check.id, state: check.state, run_id: check.run_id })),
             };
           }
@@ -968,6 +996,7 @@ export class TaskService {
       assertTaskOwner(prior);
       if (prior.revision !== request.expected_revision)
         throw new AppError("REVISION_CONFLICT", `预期修订号为 ${request.expected_revision}，实际为 ${prior.revision}`);
+      if (prior.phase !== "active") throw new AppError("TASK_READ_ONLY", "模型回写只用于活跃原任务。");
       // 业务模型与验证发布在任务锁外完成。任务记录只在最后以乐观修订号
       // 轻量递增，发布中断时由业务回执 journal 恢复，不让任务锁包住 Git/模型 IO。
       assertEnhancedModelWrites(!!prior.business_model_policy || !!prior.business_plans?.length);
@@ -975,11 +1004,22 @@ export class TaskService {
       const snapshot = await reviewSnapshot(this.binding, prior.baseline_head, prior.workspace_baseline);
       const execution = await validationReview(this.binding, prior, snapshot.hash, snapshot.paths);
       assertValidationReview(execution);
-      assertBusinessPlan(await businessPlanReview(this.binding, prior, snapshot.hash, snapshot.paths, execution));
+      const business = await businessPlanReview(this.binding, prior, snapshot.hash, snapshot.paths, execution);
+      assertBusinessPlan(business);
       let receipt: unknown;
       const { task_id: _taskId, expected_revision: _revision, ...value } = request;
-      receipt = await applyBusinessDelta(this.binding, prior, value);
-      const saved = await this.store.updateCandidate(request.task_id, request.expected_revision, prior);
+      const recovery = business.state === "checked" && "recovery" in business ? business.recovery : undefined;
+      let saved: Task;
+      if (recovery) {
+        // 慢审查已在锁外完成，事后回执及模型发布须与同一任务修订提交，避免并发改验收后仍发布旧结论。
+        saved = await this.store.update(request.task_id, request.expected_revision, async current => {
+          receipt = await applyBusinessDelta(this.binding, current, value, { snapshot: snapshot.hash, recovery });
+          return current;
+        });
+      } else {
+        receipt = await applyBusinessDelta(this.binding, prior, value, { snapshot: snapshot.hash });
+        saved = await this.store.updateCandidate(request.task_id, request.expected_revision, prior);
+      }
       return {
         outcome: "ok",
         code: "BUSINESS_DELTA_APPLIED",
@@ -1158,7 +1198,7 @@ export class TaskService {
         ? undefined
         : "BUSINESS_DELTA_REVIEW_REQUIRED";
       const businessPlanCode = businessPlan.required && businessPlan.state !== "checked"
-        ? businessPlan.state === "missing" ? "BUSINESS_PLAN_REQUIRED"
+        ? businessPlan.state === "missing" ? (businessPlan.recovery ? "BUSINESS_PLAN_RECOVERY_REQUIRED" : "BUSINESS_PLAN_REQUIRED")
           : "boundary" in businessPlan && businessPlan.boundary?.issues.length ? "BUSINESS_BOUNDARY_VIOLATION"
           : "issues" in businessPlan && businessPlan.issues?.length ? "BUSINESS_PLAN_INPUT_PENDING"
           : "BUSINESS_SCENARIO_REQUIRED"
@@ -1193,7 +1233,7 @@ export class TaskService {
         policyCodes, missingChangeItems: task.change_items.length === 0,
         pending, acceptance, validations, unexpected, nextActions,
       });
-      const recoveryActions = blockers.map(({ code, stage, action, tool, message, details }) => ({
+      const recoveryActions = blockers.filter(item => !item.details?.blocked_by).map(({ code, stage, action, tool, message, details }) => ({
         code, stage, action, ...(tool ? { tool } : {}), instruction: message, ...(details ? { details } : {}),
       }));
       const retryState = reviewRetryState(this.binding.root, task_id, snapshot, blockers);

@@ -15,6 +15,7 @@ import {
 import { ImplementationBasisRecordSchema } from "../quality/basis-contracts.js";
 import { ValidationPlanRecordSchema } from "../quality/validation-contracts.js";
 import { BusinessPlanRecord } from "../quality/business-plan-contracts.js";
+import { BusinessRecoveryRecord } from "../quality/business-recovery-contracts.js";
 import { RequirementTaskKind } from "./requirement-group.js";
 import {
   BusinessDeltaRecordSchema,
@@ -188,6 +189,7 @@ export const TaskSchema = z
     business_deltas: z.array(BusinessDeltaRecordSchema).max(20).optional(),
     business_model_policy: z.literal(1).optional(),
     business_plans: z.array(BusinessPlanRecord).max(6).optional(),
+    business_plan_recoveries: z.array(BusinessRecoveryRecord).max(20).optional(),
     acceptance_criteria: z.array(AcceptanceCriterionSchema).min(1).max(100),
     knowledge_versions: z
       .array(z.object({ id: IdSchema, version: TextSchema }).strict())

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RecoveryReference } from "./business-recovery-contracts.js";
 import { readdir } from "node:fs/promises";
 import type { Task } from "../domain/task.js";
 import { AppError } from "../domain/error.js";
@@ -61,6 +62,8 @@ export type BusinessDeltaTask = Pick<
   | "requirement"
   | "corrections"
   | "acceptance_criteria"
+  | "business_plan_recoveries"
+  | "business_plans"
 > & { business_deltas?: BusinessDeltaRecord[] | undefined };
 const same = (left: unknown, right: unknown) =>
   JSON.stringify(left) === JSON.stringify(right);
@@ -89,6 +92,7 @@ const AttemptSchema = z
       .regex(/^[a-f0-9]{64}$/)
       .optional(),
     revalidation_only: z.boolean().optional(),
+    business_plan_recovery: RecoveryReference.optional(),
   })
   .strict();
 const JournalSchema = z
@@ -431,7 +435,8 @@ export async function businessDeltaReview(
         !sameRule ||
         !model
           ? "conflict"
-          : receipt.review_snapshot !== snapshot
+          : receipt.review_snapshot !== snapshot || receipt.business_plan_recovery?.fingerprint !==
+            (task.business_plans?.length ? undefined : task.business_plan_recoveries?.at(-1)?.fingerprint)
           ? "stale"
           : "applied";
       if (state === "applied" && rule && model && model.schema_version !== 1) {
@@ -565,6 +570,7 @@ export async function applyBusinessDelta(
   binding: WorktreeBinding,
   task: BusinessDeltaTask,
   value: unknown,
+  reviewed?: { snapshot: string; recovery?: BusinessDeltaReceipt["business_plan_recovery"] },
 ): Promise<BusinessDeltaReceipt> {
   assertBinding(binding, task);
   await assertBaseline(binding, task as Task);
@@ -587,6 +593,8 @@ export async function applyBusinessDelta(
     task.workspace_baseline,
   );
   assertAcceptance(task, record, snapshot.hash);
+  if (reviewed && reviewed.snapshot !== snapshot.hash)
+    throw new AppError("REVIEW_SNAPSHOT_CHANGED", "回写前工作树已与业务审查快照不同。");
   const files = new ProjectFiles(binding.root);
   const apply = async () => {
     const path = receiptPath(task, record);
@@ -631,7 +639,7 @@ export async function applyBusinessDelta(
           "BUSINESS_DELTA_SOURCE_STALE",
           "草案需求来源已变化，请先追加修订草案并重新核验预期",
         );
-    const makeReceipt = (published: ModernModel, token: string) =>
+    const makeReceipt = (published: ModernModel, token: string, recovery: BusinessDeltaReceipt["business_plan_recovery"]) =>
       BusinessDeltaReceiptSchema.parse({
         task_id: task.id,
         delta_id: record.input.id,
@@ -648,14 +656,15 @@ export async function applyBusinessDelta(
             )
           : null,
         review_snapshot: token,
+        ...(recovery ? { business_plan_recovery: recovery } : {}),
         applied_at: new Date().toISOString(),
       });
-    const publishSharedApply = async (published: ModernModel, reviewToken = snapshot.hash) => {
+    const publishSharedApply = async (published: ModernModel, reviewToken = snapshot.hash, operationId = marker) => {
       // 共享快照和应用回执必须使用同一 operation_id；失败时保留本地 pending，
       // 下一次调用会先恢复并重试这一事务，不能把本地模型当成已同步。
       return publishModelShadow(binding, published as unknown as Record<string, unknown>, {
         receipt: {
-          operation_id: marker,
+          operation_id: operationId,
           task_id: task.id,
           delta_id: record.input.id,
           delta_fingerprint: record.fingerprint,
@@ -694,9 +703,9 @@ export async function applyBusinessDelta(
             "BUSINESS_DELTA_CONFLICT",
             "中断后的目标规则已被其他变更修改，请先核对业务链，不能认领旧发布为当前结果",
           );
-        await publishSharedApply(recovered, journal.pending.review_snapshot);
+        await publishSharedApply(recovered, journal.pending.review_snapshot, journal.pending.marker);
         preserveReceipt(
-          makeReceipt(recovered, journal.pending.review_snapshot),
+          makeReceipt(recovered, journal.pending.review_snapshot, journal.pending.business_plan_recovery),
         );
         await save(files, path, journal);
       }
@@ -711,7 +720,16 @@ export async function applyBusinessDelta(
         "BUSINESS_DELTA_CONFLICT",
         "当前规则不同于原发布规则，请建立新的业务变更，不能只刷新回执",
       );
-    if (prior?.review_snapshot === snapshot.hash) return prior;
+    if (prior?.review_snapshot === snapshot.hash) {
+      // 同一源码可能在新验收映射下重新复核；只追加回执，避免重复发布同一条规则。
+      if (reviewed && prior.business_plan_recovery?.fingerprint !== reviewed.recovery?.fingerprint && model) {
+        const refreshed = makeReceipt(model, snapshot.hash, reviewed.recovery);
+        preserveReceipt(refreshed);
+        await save(files, path, journal);
+        return refreshed;
+      }
+      return prior;
+    }
     if (!prior && initialModel && model) throw new AppError("BUSINESS_DELTA_CONFLICT", "验证期间已建立同 ID 模型，不能覆盖，请读取当前版本并更新草案");
     if (!prior && model) assertUnchanged(model, record);
     if (
@@ -853,6 +871,7 @@ export async function applyBusinessDelta(
       input_hash: inputHash,
       marker,
       review_snapshot: snapshot.hash,
+      ...(reviewed?.recovery ? { business_plan_recovery: reviewed.recovery } : {}),
       expected_revision:
         removing && prior && model ? model.revision : (model?.revision ?? 0) + 1,
       ...(removing && prior ? { revalidation_only: true } : {}),
@@ -895,7 +914,7 @@ export async function applyBusinessDelta(
     journal.pending.published_hash = publishedIndex.hash;
     await save(files, path, journal);
     await publishSharedApply(published);
-    const receipt = makeReceipt(published, snapshot.hash);
+    const receipt = makeReceipt(published, snapshot.hash, reviewed?.recovery);
     preserveReceipt(receipt);
     await save(files, path, journal);
     if (

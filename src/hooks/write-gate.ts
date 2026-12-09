@@ -12,6 +12,8 @@ import { singleCommand, shellDialect } from "./shell-policy.js";
 import type { DiagnosticContext } from "../observability/diagnostic-context.js";
 import { diagnosticAction, diagnosticCause } from "./diagnostic-context.js";
 import { modificationScope } from "../quality/business-plan.js";
+import { businessPlanRequired } from "../quality/business-plan-policy.js";
+import { reviewSnapshot } from "../git/review-snapshot.js";
 import { plannedModelWriteIssues } from "./planned-model-write.js";
 import { domainGuidance } from "../tools/task-guidance.js";
 import { guidanceEnabled } from "../runtime/guidance-release.js";
@@ -108,9 +110,18 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   }
   const recoveryGate = await mergeRecoveryWrite(input, binding, task, pluginRoot, diagnostic, targets);
   if (recoveryGate) return stop(recoveryGate.reason, recoveryGate.instruction);
+  const args = toolArguments(input);
+  const validation = kind === "shell" && savedValidation(singleCommand(args?.cmd ?? args?.command, shellDialect(input.cwd, args?.shell)), input, binding, task, pluginRoot);
   const plan = task.business_plans?.at(-1);
-  if (task.business_model_policy && !plan && !task.workspace_baseline?.merge_recovery)
-    return stop("BUSINESS_PLAN_REQUIRED", "当前任务启用了业务计划。先用 task_update 保存规则、实际代码位置和场景验收，再修改业务代码。");
+  if (!validation && !plan && await businessPlanRequired(binding, task)) {
+    const snapshot = await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline);
+    if (!snapshot.paths.length) return stop("BUSINESS_PLAN_REQUIRED", "当前需求涉及业务规则。先在原任务登记规则草案，用 task_update.business_plan 绑定原文、范围和命名场景，再修改实现。");
+    // 旧任务可以补独立的场景测试。只接受清单内、目标明确且位于原工作范围的测试文件；后续仍执行普通写入检查。
+    const testOnly = (kind === "patch" || targetResolution === "known") && targets.length > 0 && targets.every(path =>
+      /(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path)
+      && (!task.scope_paths?.length || task.scope_paths.some(scope => path === scope || path.startsWith(scope + "/"))));
+    if (!testOnly) return stop("BUSINESS_PLAN_RECOVERY_REQUIRED", "原任务已有实现差异，先完整 task_check。可运行已登记验证，核对差异和命名场景后用 task_update.business_plan_recovery 申请事后复核。");
+  }
   if (plan && !task.workspace_baseline?.merge_recovery) {
     diagnostic.stage = "context";
     const issues = await plannedModelWriteIssues(binding, task, plan);
@@ -120,8 +131,6 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   const planned = task.change_items.filter(item => item.action === "modify").map(item => item.target_path);
   // 普通任务与冲突恢复共用同一验证入口核验，绑定当前项目、任务和已保存检查。
   // 验证可能在首次修改前运行，不以存在修改清单作为执行已有测试的前置条件。
-  const args = toolArguments(input);
-  const validation = kind === "shell" && savedValidation(singleCommand(args?.cmd ?? args?.command, shellDialect(input.cwd, args?.shell)), input, binding, task, pluginRoot);
   diagnostic.stage = "target"; diagnostic.planned_count = Math.min(planned.length, 500);
   if (!planned.length) diagnostic.target_scope = "unplanned";
   if (!planned.length && !validation) return stop("WRITE_SCOPE_REQUIRED", "先用 task_update.change_items 记录本次修改位置、原因和相关验收，保留已有 ID。");

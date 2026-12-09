@@ -2,7 +2,6 @@ import { AppError } from "../domain/error.js";
 import type { Task } from "../domain/task.js";
 import type { WorktreeBinding } from "../git/index.js";
 import { ProjectFiles } from "../storage/project-files.js";
-import { SavedRuleV3 } from "../understanding/model-contracts.js";
 import { dependencyFingerprint, ruleFingerprint } from "../understanding/model-evidence.js";
 import { loadWorktreeModels } from "../project-knowledge/worktree-models.js";
 import { behaviorFiles } from "./behavior-execution.js";
@@ -12,7 +11,10 @@ import type { BusinessPlanRecord } from "./business-plan-contracts.js";
 import { activeBusinessDeltas, planRule, relatedPaths, ruleKey } from "./business-plan-targets.js";
 import { readValidationRun } from "./validation-store.js";
 import type { validationReview } from "./validation-review.js";
-import { enhancedBusinessDelta } from "./business-delta-contracts.js";
+import { businessPlanRequired } from "./business-plan-policy.js";
+import { additionalReviewPaths, verifyBusinessRecovery } from "./business-plan-recovery.js";
+import { recoveryReference } from "./business-recovery-contracts.js";
+import { reviewRecoveryBoundary } from "./business-recovery-boundary.js";
 
 type Execution = Awaited<ReturnType<typeof validationReview>>;
 
@@ -89,18 +91,33 @@ export async function businessPlanIssues(binding: WorktreeBinding, task: Task, r
 /** 已验证的模型可以回写草案。范围、来源或真实行为不通过时，关闭和模型发布共用同一门槛。 */
 export async function businessPlanReview(binding: WorktreeBinding, task: Task, snapshot: string, changed: string[], execution: Execution) {
   const record = task.business_plans?.at(-1);
-  const deltas = activeBusinessDeltas(task);
-  const required = !!record || task.business_model_policy === 1 || deltas.some(delta => enhancedBusinessDelta(delta.input)
-    || !!SavedRuleV3.safeParse(delta.before_rule).data?.semantics);
-  if (!required && !task.acceptance_criteria.some(item => item.business_check)) return { state: "not_applicable" as const, required: false };
+  if (!record) {
+    if (!await businessPlanRequired(binding, task)) return { state: "not_applicable" as const, required: false };
+    const recovered = task.business_plan_recoveries?.at(-1);
+    const describeRecovery = async () => {
+      const info = { mode: "retrospective" as const, additional_paths: additionalReviewPaths(task, changed) };
+      try { return { ...info, supporting_edits_required: (await reviewRecoveryBoundary(binding, task, changed)).supporting }; }
+      catch (error) { return { ...info, reason: error instanceof Error ? error.message : "请核对业务规则范围。", ...(error instanceof AppError ? error.data : {}) }; }
+    };
+    if (recovered) {
+      // 每次发布、关闭都重新核对运行结果及来源，旧回执不能代表新快照或新规则。
+      if (recovered.review_snapshot === snapshot) try {
+        const verified = await verifyBusinessRecovery(binding, task, snapshot, changed, execution, {
+          scenarios: recovered.scenarios.map(({ run_id, ...mapping }) => mapping), additional_paths: recovered.additional_paths, supporting_edits: recovered.supporting_edits,
+        }, recovered);
+        if (verified.fingerprint === recovered.fingerprint) return { state: "checked" as const, required: true, recovery: recoveryReference(recovered) };
+      } catch (error) {
+        return { state: "missing" as const, required: true, recovery: { ...await describeRecovery(),
+          reason: error instanceof Error ? error.message : "请重新核对原任务证据。" } };
+      }
+    }
+    return { state: "missing" as const, required: true, ...(changed.length ? { recovery: await describeRecovery() } : {}) };
+  }
   const files = new ProjectFiles(binding.root);
   const focusRules = new Set(record?.input.rules.map(rule => rule.model_id + "/" + rule.rule_id));
   const loaded = await loadWorktreeModels(binding, files, focusRules);
   const { knowledge } = loaded;
   const all = [...loaded.models, ...loaded.reviewCandidates];
-  const enhancedAcceptance = task.acceptance_criteria.some(item => item.business_check && all.some(model => model.id === item.business_check!.model_id
-    && model.schema_version === 3 && model.rules.some(rule => rule.id === item.business_check!.rule_id && !!rule.semantics)));
-  if (!record) return required || enhancedAcceptance ? { state: "missing" as const, required: true } : { state: "not_applicable" as const, required: false };
   const issues = await businessPlanIssues(binding, task, record, knowledge, all);
   const boundary = await businessBoundary(binding, task, record, changed);
   const scenarios = await behaviorReview(files, task, record, execution, snapshot);
@@ -118,6 +135,8 @@ export async function businessPlanReview(binding: WorktreeBinding, task: Task, s
 
 export function assertBusinessPlan(review: Awaited<ReturnType<typeof businessPlanReview>>) {
   if (!review.required || review.state === "checked") return;
+  if (review.state === "missing" && review.recovery)
+    throw new AppError("BUSINESS_PLAN_RECOVERY_REQUIRED", "原任务已有实现，读取 task_check 的当前快照，在 task_update 单独提交 business_plan_recovery。", { recovery: review.recovery });
   throw new AppError(review.state === "missing" ? "BUSINESS_PLAN_REQUIRED" : "BUSINESS_PLAN_INCOMPLETE",
     "先核对业务计划的原文、影响与修改范围，再执行关联的命名场景测试。详情见 task_check 的 quality.business_plan。");
 }

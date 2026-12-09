@@ -13,6 +13,7 @@ import {
 import { ImplementationBasisInputSchema } from "../quality/basis-contracts.js";
 import { ValidationPlanInputSchema } from "../quality/validation-contracts.js";
 import { BusinessPlanInput } from "../quality/business-plan-contracts.js";
+import { BusinessRecoveryInput } from "../quality/business-recovery-contracts.js";
 import {
   BusinessDeltaInputSchema,
   BusinessDeltaCheckSchema,
@@ -89,6 +90,7 @@ export const TaskUpdateInputSchema = z
     acceptance_revision:AcceptanceRevisionInput.optional(),
     business_assessment: BusinessAssessmentSchema.optional(),
     business_plan: BusinessPlanInput.optional().describe("编码前保存原文条目、规则/草案、关联位置处理和场景到命名测试的映射"),
+    business_plan_recovery: BusinessRecoveryInput.optional().describe("已有实现且从未登记业务计划时，单独提交当前 review_snapshot 和验收对应的真实命名测试，申请原任务事后复核"),
     requirement_sources: z.array(RequirementSourceInput).max(30).optional(),
     business_deltas: z
       .array(BusinessDeltaInputSchema)

@@ -106,12 +106,12 @@ try {
     assert.equal(bundle.split(JSON.stringify(current)).length, 2, "Runtime version must occur exactly once");
     await writeFile(bundlePath, bundle.replace(JSON.stringify(current), JSON.stringify(prior)));
     await run("tar", ["-czf", runtimeArchive, "-C", runtimeDirectory,
-      "cli.mjs", "hooks.mjs", "symbol-index.mjs", "behavior-reporter.mjs"], temporary);
+      "cli.mjs", "hooks.mjs", "symbol-index.mjs", "behavior-reporter.mjs", "playwright-reporter.mjs"], temporary);
     const archive = await readFile(runtimeArchive);
     const loaderPath = join(source, "runtime/loader.mjs");
     const loader = await readFile(loaderPath, "utf8");
     // 合成旧包时 CLI 字节已改变，按真实构建规则重新计算每个缓存资产的大小和摘要。
-    const proofs = Object.fromEntries(await Promise.all(["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs"].map(async name => {
+    const proofs = Object.fromEntries(await Promise.all(["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs","playwright-reporter.mjs"].map(async name => {
       const bytes = await readFile(join(runtimeDirectory,name));
       return [name,{size:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")}];
     })));

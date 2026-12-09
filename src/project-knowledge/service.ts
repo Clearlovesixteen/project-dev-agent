@@ -1,4 +1,5 @@
 import { auditPeers, modelObjectIndex } from "./model-object-index.js";
+import { recoveredDeltaRules } from "../quality/business-recovery-contracts.js";
 import { createHash } from "node:crypto";
 import { loadConfig, type ProjectConfig } from "../knowledge/config.js";
 import { ProjectFiles } from "../storage/project-files.js";
@@ -305,6 +306,7 @@ function snapshotDescendsFrom(snapshots: Map<string, ModuleSnapshot>, currentId:
 function taskCoversAllModelRules(task: Awaited<ReturnType<TaskStore["load"]>>, model: ReturnType<typeof worktreeModel>, reviewToken: string): boolean {
   if (!model || model.schema_version === 1) return false;
   const planned = new Set(task.business_plans?.at(-1)?.input.rules.filter(item => item.model_id === model.id).map(item => item.rule_id));
+  for (const delta of recoveredDeltaRules(task, reviewToken)) if (delta.input.model_id === model.id) planned.add(delta.input.rule_id);
   const checked = new Set(task.acceptance_criteria.filter(item => item.status === "checked" && item.review_snapshot === reviewToken
     && item.business_check?.model_id === model.id).map(item => item.business_check!.rule_id));
   return model.rules.every(rule => planned.has(rule.id) || checked.has(rule.id));

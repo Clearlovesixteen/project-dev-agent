@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RecoveryReference } from "./business-recovery-contracts.js";
 import { IdSchema, ReviewSnapshotSchema, TextSchema } from "../domain/common.js";
 import { BusinessRuleV3, ModelMetadata, ModelSource, SavedRule, SavedRuleV3 } from "../understanding/model-contracts.js";
 import { ScenarioRetirement } from "../understanding/scenario-retirement.js";
@@ -42,6 +43,7 @@ export const BusinessDeltaReceiptSchema = z.object({
   model_id: IdSchema, model_revision: z.number().int().positive(), rule_id: IdSchema,
   operation: z.enum(["add", "modify", "remove"]), published_rule_fingerprint: ReviewSnapshotSchema.nullable(),
   review_snapshot: ReviewSnapshotSchema, applied_at: z.string().datetime({ offset: true }),
+  business_plan_recovery: RecoveryReference.optional(),
 }).strict();
 export type BusinessDeltaInput = z.infer<typeof BusinessDeltaInputSchema>;
 export type BusinessDeltaRecord = z.infer<typeof BusinessDeltaRecordSchema>;

@@ -6,10 +6,10 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const VERSION = "0.16.5";
-const ARCHIVE_SHA256 = "81fd1033c608dfa08bb1d9ba3483377af52625ef438d68c637d22fd6738f4a50";
-const RUNTIME_FILES = ["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs"];
-const FILE_PROOFS = {"cli.mjs":{"size":1926761,"sha256":"65b8398065156b6c00c072dcbdff9b9e598fb405133cfb31e0a92e528f8aefb6"},"hooks.mjs":{"size":830809,"sha256":"d693a0dffd8c669eb09834b088e0103bf3512b2ff9fb9b6dab825a5bd5d76cfe"},"symbol-index.mjs":{"size":627095,"sha256":"037e84c9b24f0858c15f648601093768ef6eb1a4c11d59aabb5bddd4332b263b"},"behavior-reporter.mjs":{"size":516,"sha256":"6a7d3c760b7bbb2aa10bde17a8a51830572cfa95f83457dd654fe7da89570f50"}};
+const VERSION = "0.16.6";
+const ARCHIVE_SHA256 = "f6b53bcacd247b9c56d1e8be14fbc3f6862239477d0d3a82689f7b662e8114be";
+const RUNTIME_FILES = ["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs","playwright-reporter.mjs"];
+const FILE_PROOFS = {"cli.mjs":{"size":1947298,"sha256":"98cc91c261cb3f2ac5831bcc0e5dfb7c39bef16f6fa0380dbefe73f7e6e2587b"},"hooks.mjs":{"size":836206,"sha256":"c40550fd04e756c9ecb5e22e9d72165f0b8681cab27f84223ee70b2b4a0c9992"},"symbol-index.mjs":{"size":627095,"sha256":"037e84c9b24f0858c15f648601093768ef6eb1a4c11d59aabb5bddd4332b263b"},"behavior-reporter.mjs":{"size":516,"sha256":"6a7d3c760b7bbb2aa10bde17a8a51830572cfa95f83457dd654fe7da89570f50"},"playwright-reporter.mjs":{"size":1065,"sha256":"3332faf47223a690e6293b9a78509afe6ae3f04309862f9c8d98f708097e6730"}};
 
 function readField(buffer, start, length) {
   return buffer.subarray(start, start + length).toString("utf8").replace(/\0.*$/, "");
