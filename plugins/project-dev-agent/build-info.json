@@ -222,8 +222,8 @@
     },
     {
       "path": "runtime/loader.mjs",
-      "bytes": 6018,
-      "sha256": "9034c2f4eb108bfcd011a201733f277ab145eed08b56515912100df017846f06"
+      "bytes": 7185,
+      "sha256": "81ef3aaad36adf58a469dc44e9dfd8cc44301cac5b21d30bba4ef008a650c5b9"
     },
     {
       "path": "runtime/runtime-bundle.tgz",

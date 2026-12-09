@@ -5,11 +5,39 @@ import { mkdir, readFile, rename, rm, lstat, writeFile } from "node:fs/promises"
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
 const VERSION = __VERSION__;
 const ARCHIVE_SHA256 = __ARCHIVE_SHA256__;
 const RUNTIME_FILES = __RUNTIME_FILES__;
 const FILE_PROOFS = __FILE_PROOFS__;
+
+// Windows 上其他读取者或扫描程序可能短时阻止 rename。仅在竞争路径退避，总等待不超过半秒。
+const sharingDelays = [10, 25, 60, 125, 250];
+const sharingConflict = error => ["EPERM", "EACCES", "EBUSY"].includes(error.code);
+function unavailableDuringRepair(error) {
+  if (error.code !== "ENOENT" && !sharingConflict(error)) throw error;
+}
+
+/** 各进程先写各自的临时文件，再原子替换。另一个进程已写入相同字节时可直接复用。 */
+async function replaceFile(target, data) {
+  const tmp = join(dirname(target), ".repair-" + randomUUID());
+  const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  try {
+    await writeFile(tmp, bytes, { flag: "wx", mode: 0o600 });
+    for (let attempt = 0; ; attempt++) {
+      try { await rename(tmp, target); return; }
+      catch (error) {
+        if (!sharingConflict(error)) throw error;
+        const info = await lstat(target).catch(unavailableDuringRepair);
+        if (info && !info.isFile()) throw error;
+        if (info?.size === bytes.length && (await readFile(target).catch(unavailableDuringRepair))?.equals(bytes)) return;
+        if (attempt === sharingDelays.length) throw error;
+        await delay(sharingDelays[attempt]);
+      }
+    }
+  } finally { await rm(tmp, { force: true }); }
+}
 
 function readField(buffer, start, length) {
   return buffer.subarray(start, start + length).toString("utf8").replace(/\0.*$/, "");
@@ -63,18 +91,13 @@ export async function ensureRuntime(importMetaUrl) {
         const current = await stamp(path);
         if (current && (saved[name] === current || (BigInt(proof.size) === (await lstat(path, { bigint: true })).size
           && sha(await readFile(path)) === proof.sha256 && current === await stamp(path)))) { stamps[name] = current; continue; }
-      } catch (error) { if (error.code !== "ENOENT") throw error; }
+      } catch (error) { unavailableDuringRepair(error); }
       invalid.push(name);
     }
     return { invalid, stamps, changed: JSON.stringify(saved) !== JSON.stringify(stamps) };
   };
   // 同一摘要的并发修复只会写入相同字节；原子替换单个受损文件，长驻会话的目录始终存在。
   await mkdir(cacheRoot, { recursive: true });
-  const replaceFile = async (target, data) => {
-    const tmp = join(cacheRoot, ".repair-" + randomUUID());
-    try { await writeFile(tmp, data, { flag: "wx", mode: 0o600 }); await rename(tmp, target); }
-    finally { await rm(tmp, { force: true }); }
-  };
   let result = await inspect();
   if (result.invalid.length) {
     const files = parseTar(gunzipSync(archive));
@@ -91,6 +114,7 @@ export async function ensureRuntime(importMetaUrl) {
     for (let attempt = 0; attempt < 4; attempt++) {
       result = await inspect();
       if (!result.invalid.length) break;
+      if (attempt < 3) await delay(sharingDelays[attempt]);
     }
     if (result.invalid.length) throw new Error("运行时缓存修复不完整：" + result.invalid.join(", "));
   }

@@ -52,6 +52,26 @@ test("压缩运行时被篡改时拒绝启动", async t => {
   );
 });
 
+test("缓存原子替换遇到短暂共享冲突可恢复，持续占用则报错且保留坏文件供修复", async t => {
+  const home = await mkdtemp(join(tmpdir(), "pda-runtime-sharing-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const preload = new URL("./helpers/busy-runtime-rename.js", import.meta.url).href;
+  const run = (stalled = false) => execute(process.execPath, ["--import", preload, entry, "doctor"], {
+    cwd: home, env: { ...process.env, CODEX_HOME: home, PDA_FIXTURE_PERSISTENT_LOCK: stalled ? "1" : "0" }, timeout: 10_000,
+  });
+  assert.equal(JSON.parse((await run()).stdout).version, VERSION);
+  const marker = (await markerPaths(join(home, "cache")))[0]!;
+  const cached = join(marker, "..", "cli.mjs"), original = await readFile(cached);
+  const invalid = Buffer.alloc(original.length, 32);
+  await writeFile(cached, invalid);
+  // 失败时不能删除后裸写、执行损坏的 CLI 或遗留修复临时文件。
+  await assert.rejects(run(true), /fixture: shared file cli\.mjs/);
+  assert.deepEqual(await readFile(cached), invalid);
+  assert.ok((await readdir(join(marker, ".."))).every(name => !name.startsWith(".repair-")));
+  assert.equal(JSON.parse((await run()).stdout).version, VERSION);
+  assert.deepEqual(await readFile(cached), original);
+});
+
 test("缓存入口截断或同大小改写后并发 doctor 能恢复真实输出", async t => {
   const home = await mkdtemp(join(tmpdir(), "pda-repair-cache-"));
   t.after(() => rm(home, { recursive: true, force: true }));
