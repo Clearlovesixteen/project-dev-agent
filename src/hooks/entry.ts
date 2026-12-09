@@ -54,7 +54,11 @@ function finish(result: Record<string, unknown>, flushSession?: FlushSessionDiag
           ...(output.hookEventName ? { event: output.hookEventName } : {}), ...(contextId ? { context_id: contextId } : {}) } };
     }
     // 正常 SessionStart 在这里连同 skipped 或 emitted 一次落盘。超时降级只记录实际写出的输出。
-    if (flushSession) await flushSession(emitted);
+    if (flushSession) {
+      // 结果已交给宿主。慢盘可以用到剩余时间，挂起的写入也须在 3 秒宿主上限前结束。
+      const remaining = 2400 - (performance.now() - started);
+      await flushSession(emitted, Math.max(1, Math.min(850, remaining)));
+    }
     else if (emitted) await bestEffort(() => new DiagnosticWriter().record("context.emitted", emitted), 50);
     if (!expired && pendingInput?.hook_event_name === "PreToolUse") {
       // 决策已写入 stdout。让仍在追加的本地诊断完成并解锁，空闲进程直接退出。

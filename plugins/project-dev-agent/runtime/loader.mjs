@@ -7,9 +7,9 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const VERSION = "0.16.6";
-const ARCHIVE_SHA256 = "f6b53bcacd247b9c56d1e8be14fbc3f6862239477d0d3a82689f7b662e8114be";
+const ARCHIVE_SHA256 = "a1c5822d1b4b5dad72335fd0a5bbaf67d746db5fb4ef397fa7ed6d2e7fa75424";
 const RUNTIME_FILES = ["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs","playwright-reporter.mjs"];
-const FILE_PROOFS = {"cli.mjs":{"size":1947298,"sha256":"98cc91c261cb3f2ac5831bcc0e5dfb7c39bef16f6fa0380dbefe73f7e6e2587b"},"hooks.mjs":{"size":836206,"sha256":"c40550fd04e756c9ecb5e22e9d72165f0b8681cab27f84223ee70b2b4a0c9992"},"symbol-index.mjs":{"size":627095,"sha256":"037e84c9b24f0858c15f648601093768ef6eb1a4c11d59aabb5bddd4332b263b"},"behavior-reporter.mjs":{"size":516,"sha256":"6a7d3c760b7bbb2aa10bde17a8a51830572cfa95f83457dd654fe7da89570f50"},"playwright-reporter.mjs":{"size":1065,"sha256":"3332faf47223a690e6293b9a78509afe6ae3f04309862f9c8d98f708097e6730"}};
+const FILE_PROOFS = {"cli.mjs":{"size":1947298,"sha256":"98cc91c261cb3f2ac5831bcc0e5dfb7c39bef16f6fa0380dbefe73f7e6e2587b"},"hooks.mjs":{"size":836284,"sha256":"6bd4253d2306018d1076e2c63c88de184c5966129712ffba110c0e86f26a47a0"},"symbol-index.mjs":{"size":627095,"sha256":"037e84c9b24f0858c15f648601093768ef6eb1a4c11d59aabb5bddd4332b263b"},"behavior-reporter.mjs":{"size":516,"sha256":"6a7d3c760b7bbb2aa10bde17a8a51830572cfa95f83457dd654fe7da89570f50"},"playwright-reporter.mjs":{"size":1065,"sha256":"3332faf47223a690e6293b9a78509afe6ae3f04309862f9c8d98f708097e6730"}};
 
 function readField(buffer, start, length) {
   return buffer.subarray(start, start + length).toString("utf8").replace(/\0.*$/, "");

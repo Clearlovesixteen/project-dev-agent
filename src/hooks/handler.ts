@@ -23,7 +23,7 @@ import { isBootstrapCommand, canBootstrap } from "./bootstrap-gate.js";
 import { inspectEnrolledProject } from "../project-enrollment.js";
 
 /** 会话入口在 stdout 成功后提交本批事件；没有实际输出上下文时省略交付事件。 */
-export type FlushSessionDiagnostics = (emitted?: DiagnosticRecordInput) => Promise<void>;
+export type FlushSessionDiagnostics = (emitted?: DiagnosticRecordInput, remainingBudgetMs?: number) => Promise<void>;
 
 /** 原生钩子提供项目入口并检查支持的写入路径；不执行项目脚本、不覆盖其他专业流程。 */
 export async function handleHook(raw: unknown, pluginRoot: string, home?: string,
@@ -65,7 +65,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     const snapshot = { ...diagnostic, ...data.context };
     pendingRecords.push({ name, input: { ...data, context: snapshot } });
   };
-  const flushRecords: FlushSessionDiagnostics = async emitted => {
+  const flushRecords: FlushSessionDiagnostics = async (emitted, remainingBudgetMs = 350) => {
     // 先取走快照再等待写盘，重复回调不会重复产生准备或交付事件。
     if (!pendingRecords.length) return;
     const batch = pendingRecords.splice(0, pendingRecords.length);
@@ -75,8 +75,8 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
       await writer.recordMany(batch);
       return;
     }
-    // 会话启动只写一批，给正常慢盘留出余量；写前等高频路径沿用短预算。
-    await bestEffort(() => writer.recordMany(batch), input.hook_event_name === "SessionStart" ? 350 : 50);
+    // 会话启动只写一批。原生入口按 stdout 写出后的剩余时间收尾，直接调用沿用默认预算。
+    await bestEffort(() => writer.recordMany(batch), input.hook_event_name === "SessionStart" ? remainingBudgetMs : 50);
   };
   const complete = async (output: Record<string, unknown>) => {
     if (input.hook_event_name === "SessionStart" && control.onSessionDiagnostics) {

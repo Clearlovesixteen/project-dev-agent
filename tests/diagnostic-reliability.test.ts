@@ -59,6 +59,18 @@ test("自动钩子在工作范围外正常跳过，不把其他项目计作上�
   assert.equal(events.filter(event => event.event_name === "context.emitted").length, 0);
 });
 
+test("会话启动的诊断磁盘挂起时仍返回原决定，并在有限时间内退出", async t => {
+  const fixture = await createGitFixture(); t.after(fixture.cleanup);
+  const other = await createGitFixture(); t.after(other.cleanup);
+  const home = await temporaryHome(t);
+  await new PluginSettings(home).configure({ workspace: fixture.path, apply: true, expected_revision: null });
+  await new RuntimeSettings(home).configure({ apply: true, expected_revision: null, mode: "auto" });
+  // 测试写入会等待 30 秒，子进程须自行结束并返回一次完整的宿主输出。
+  const output = runSlowSessionStart(home, { session_id: "outside-stalled", cwd: other.path }, true);
+  assert.match(String(output.systemMessage), /未参与本轮/);
+  assert.equal(output.hookSpecificOutput, undefined);
+});
+
 test("auto 首次使用 Git 项目能给出初始化入口，钩子本身不擅自保存项目配置", async t => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
   const home = await temporaryHome(t);
