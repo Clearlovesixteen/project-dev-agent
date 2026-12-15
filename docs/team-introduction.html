@@ -71,7 +71,7 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </header>
 <main class="page" id="main">
 <section class="hero" id="top" aria-labelledby="title">
-<div class="eyebrow">研发团队沟通 · 2026.11.02</div>
+<div class="eyebrow">研发团队沟通 · 2026.12.15</div>
 <div class="hero-grid">
 <div>
 <h1 id="title">让 AI 的开发，<br>接上<em>项目的上下文。</em>
@@ -91,7 +91,7 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </div>
 <div>
 <dt>当前阶段</dt>
-<dd>v0.14.0 · 项目级业务模型、写入门禁与稳定生码</dd>
+<dd>v0.16.7 · 项目级业务模型、修改范围与任务验收</dd>
 </div>
 </dl>
 </aside>
@@ -717,8 +717,8 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </div>
 <p class="intro-note">维护者从自己的 D1 查询导出元数据，可用现有 <code>insights</code> 命令生成私用报告。报告提供近期调用链，标出疑似重复拒绝、接入范围异常和冲突恢复循环；同一次调用去重，跨项目不混串。它们是待核对线索，保护性拒绝也可能正确生效。原始命令或错误正文仍需另行授权，本版不自动附加上传。</p>
 <aside class="policy-note">
-<b>当前源码策略 · v0.13.7</b>
-<p>新安装首次运行 MCP 或已信任钩子时，默认开启本地和远程诊断；安装说明告知采集范围，可随时关闭。所有安装共用维护者的接收端。旧私有配置自动迁移，已关闭上传的选择继续生效。</p>
+<b>运行诊断 · v0.16.7</b>
+<p>新安装首次运行 MCP 或已信任钩子时，默认开启本地和远程诊断；安装说明告知采集范围，可随时关闭。所有安装共用维护者的接收端，已关闭上传的选择继续生效。查看插件状态时可以核对待上传数量和统计是否完整，查询本身不会触发上报。</p>
 <code>$project-dev-setup 关闭远程诊断上报</code>
 </aside>
 <p class="boundary">诊断用于维护插件，不给同事做绩效或代码质量评分。上下文输出与回执不证明真正采用；未加载、未信任或绕过插件可能没有事件。标识经去标识处理仍需保护，公开接收数据不等于已认证成员数据，语义错误还需结合明确反馈和实际代码。</p></div>
@@ -735,7 +735,7 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 <b>首次：</b>安装插件 → 在业务仓库提供 PRD / SDD → 自动入口或明确调用 → 逐个登记当前仓库、建立索引，并围绕需求建模。</p>
 <p>
 <b>后续：</b>描述需求或纠正 → 查已有实现与相关规则 → Codex 开发 → 关联检查与真实验证 → 留下本次经验。</p>
-<p class="small">新安装默认 auto，按 Codex 要求信任 SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、Stop 五类钩子后直接提需求。确认只读的正则搜索、Windows 文件读取和静态读取管道不受其他聊天任务阻挡；实际修改核对本轮任务、上下文与目标范围，动态脚本保守检查。闲聊和阅读不建任务。旧 manual 在新版首次运行时自动切换 auto，无需额外开启命令；后续主动停用会保留。安装不等于钩子已信任或本轮已参与。</p>
+<p class="small">新安装默认 auto，按 Codex 要求信任 SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、Stop 五类钩子后直接提需求。确认只读的正则搜索、Windows 文件读取和静态读取管道不受其他聊天任务阻挡；实际修改核对本轮任务、上下文与目标范围，动态脚本保守检查。闲聊和阅读不建任务。需要暂停时，可以说“只把当前项目切到 manual”。同一 Git 仓库的关联工作树共用设置，其他仓库不受影响。说“当前项目恢复继承”即可撤销。</p>
 <code>$project-dev-setup 为当前配置启用自动项目辅助</code>
 <p class="small">首次及更新后定义变化时，宿主可能要求重新审查信任。钩子不全量重扫、不运行项目脚本；同步辅助超时降级，用户已选择的开发工作流继续主导任务。</p>
 </div></div>
@@ -955,15 +955,15 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </div>
 <div class="proof-note">
 <div class="proof">
-<b>v0.14.0 本次补强</b>
-<p>写入门禁现在核对可识别的 shell 目标并保留失败状态；同一需求的多个工作树在登记后重算重叠范围；业务模型同时检查直接源码、关联依赖和项目配置指纹；诊断读取窗口截断时保持待上传。发布前以本地全量测试和安装包回归结果为准，测试数不代表实际生码收益。</p>
+<b>v0.16.7 的验收变化</b>
+<p>已采用规则的全部场景都参与核对，事后复核会列出缺口。只补充业务场景绑定时，插件核对任务、工作树、代码快照、命令、配置来源与验收定义，全部匹配才复用运行记录。新增绑定仍要逐项复核。</p>
 </div>
 <div class="proof">
 <b>仍需要团队验证的效果</b>
 <p>是否降低重复纠正和关联遗漏，是否值得额外的查询、记录与运行成本。目前尚无同需求、同验收口径的独立模型前后对照，不给出改善百分比。</p>
 </div>
 </div><p class="now">
-<b>当前边界</b>新安装默认 auto，旧 manual 升级后自动迁移；钩子须获宿主信任。业务模型按需求积累；新安装诊断默认上报、可关闭；沿用 Codex 生码与原终端权限。</p><p class="value-closing">当前已经具备这些工作机制；实际能减少多少纠正和遗漏，继续通过真实团队任务与同口径验证判断。</p></div>
+<b>当前边界</b>新安装默认使用 auto，自动检查依赖宿主信任。项目可以单独选择运行模式。同会话的子执行者只能修改主任务明确列出的文件，由主会话负责更新和关闭任务。</p><p class="value-closing">当前已经具备这些工作机制；实际能减少多少纠正和遗漏，继续通过真实团队任务与同口径验证判断。</p></div>
 </section>
 <section class="section story-phase" id="roadmap" aria-labelledby="roadmap-title" data-stage="规划 · 继续迭代">
 <header class="section-head"><span class="number" aria-hidden="true">05</span><div><span class="stage-label">规划 · 继续迭代</span><h2 id="roadmap-title">下一步做什么，依据什么推进</h2><p>以真实试用和开发者诊断安排优先级，规划不等同已实现能力。</p></div></header>
@@ -998,8 +998,8 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 <a class="repo" href="https://github.com/Clearlovesixteen/project-dev-agent" target="_blank" rel="noopener noreferrer">GitHub · Project Dev Agent ↗</a>
 </div>
 <footer class="footer">
-<span>团队介绍 · 基于 v0.13.7 版本 · 2026.11.13</span>
-<span>本次 v0.13.7 的能力与边界以<a href="https://github.com/Clearlovesixteen/project-dev-agent/tree/v0.13.7" target="_blank" rel="noopener noreferrer">版本说明</a>为准，后续规划不代表已实现。</span>
+<span>团队介绍 · 基于 v0.16.7 版本 · 2026.12.15</span>
+<span>本次 v0.16.7 的能力与边界以<a href="https://github.com/Clearlovesixteen/project-dev-agent/tree/v0.16.7" target="_blank" rel="noopener noreferrer">版本说明</a>为准，后续规划不代表已实现。</span>
 </footer>
 </main>
 
