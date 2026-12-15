@@ -3,7 +3,7 @@ import type { WorktreeBinding } from "../git/index.js";
 import { assertBaseline, assertStateIgnored } from "../git/index.js";
 import { TaskStore } from "../storage/task-store.js";
 import { ParticipationStore } from "../workflow/participation.js";
-import { Interaction, interactionOwner, type InteractionContext } from "../workflow/interaction.js";
+import { Interaction, interactionOwner, isTaskCollaborator, type InteractionContext } from "../workflow/interaction.js";
 import { checkWriteReferences } from "../quality/implementation-basis.js";
 import { denyWrite, type NativeHookInput } from "./contracts.js";
 import { projectTool, toolArguments, toolCommandDecision, writeKind } from "./tool-policy.js";
@@ -77,7 +77,8 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
     diagnostic.task_kind = task.workspace_baseline?.merge_recovery ? "merge_recovery" : "development";
     diagnostic.stage = "owner";
     const owner = interactionOwner(interaction);
-    const otherOwner = task.owner && (task.owner.session_id !== owner.session_id || task.owner.actor_id !== owner.actor_id);
+    const contributor = !task.workspace_baseline?.merge_recovery && isTaskCollaborator(task, interaction);
+    const otherOwner = !contributor && task.owner && (task.owner.session_id !== owner.session_id || task.owner.actor_id !== owner.actor_id);
     diagnostic.task_state = !task.owner ? "unowned" : otherOwner ? "other_owner" : "owned";
     if (otherOwner) return stop("TASK_SESSION_MISMATCH", "本分支任务属于另一聊天。保留原任务；使用独立工作树，或由原会话显式挂起任务后再开始，不能自动中止或接管。");
   } else if (task === undefined) diagnostic.task_state = "missing";
@@ -89,6 +90,9 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   }
   if (!task) return stop("TASK_BINDING_REQUIRED", "本分支没有活跃任务。先 task_open 保存本次需求、验收和项目实现依据，再记录关联修改清单。");
   if (state.task_id !== task.id) { diagnostic.task_state = "not_bound"; return stop("TASK_BINDING_REQUIRED", "本会话尚未核对当前任务。相关任务用 task_check(mode:\"resume\") 恢复；新需求不得直接沿用不相关任务。"); }
+  // 子执行者必须有自己的项目依据和本轮确认，写入限定为主任务已登记的文件。
+  if (isTaskCollaborator(task, interaction) && (targetResolution !== "known" || !targets.length))
+    return stop("WRITE_TARGET_UNKNOWN", "协作执行者只能修改主任务已登记的明确文件。动态命令、验证和任务管理交由主会话执行。");
   diagnostic.stage = "turn";
   if (!interaction.turn_id || state.last_turn !== interaction.turn_id) {
     diagnostic.task_state = "not_confirmed_this_turn";

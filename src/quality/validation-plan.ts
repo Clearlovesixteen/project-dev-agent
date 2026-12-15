@@ -53,7 +53,7 @@ export async function recordValidationPlan(
 }
 
 /** 旧版只有整份来源清单；仅在完整重解析后仍完全一致时接受旧计划。 */
-export async function currentValidationChecks(
+export async function validationCheckState(
   binding: WorktreeBinding,
   plan: ValidationPlanRecord,
   criteria: Criteria,
@@ -61,8 +61,9 @@ export async function currentValidationChecks(
   const files = new ProjectFiles(binding.root),
     saved = await storedProofs(files, plan);
   const current = new Set<string>();
+  const state = { current, saved, execution: new Map<string, string>() };
   if (!saved) {
-    if (legacyVersion(plan) !== plan.version) return current;
+    if (legacyVersion(plan) !== plan.version) return state;
     try {
       const { sources } = await resolveValidationTargets(files, plan.plan.checks, criteria);
       if (JSON.stringify(sources) === JSON.stringify(plan.source_versions))
@@ -70,12 +71,22 @@ export async function currentValidationChecks(
     } catch {
       /* 遗失旧计划的必要来源时保持过期。 */
     }
-    return current;
+    return state;
   }
   const { proofs } = await resolveValidationTargets(files, plan.plan.checks, criteria, true);
-  for (const check of plan.plan.checks)
-    if (saved[check.id] && saved[check.id] === proofs[check.id]) current.add(check.id);
-  return current;
+  for (const { id } of plan.plan.checks) {
+    // 旧版 v2 侧文件只有完整绑定。先验证当前完整计划，再从实物计算同口径的运行指纹。
+    if (saved[id] && saved[id] === proofs[id] && saved["@target/" + id] === proofs["@target/" + id]) {
+      current.add(id);
+      state.execution.set(id, proofs["@execution/" + id]!);
+    }
+  }
+  return state;
+}
+
+/** 执行器仍要求整个当前验收定义匹配，不能用历史结果启动已过期的计划。 */
+export async function currentValidationChecks(binding: WorktreeBinding, plan: ValidationPlanRecord, criteria: Criteria) {
+  return (await validationCheckState(binding, plan, criteria)).current;
 }
 
 /** 兼容只检查执行配置的原调用方。交付验收还需 currentValidationChecks 核对准则定义。 */

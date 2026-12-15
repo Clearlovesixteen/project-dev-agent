@@ -1,8 +1,7 @@
-import { opendir } from "node:fs/promises";
+import { eventFiles } from "./event-files.js";
 import type { ProjectFiles } from "../storage/project-files.js";
-import { hasCode } from "../storage/project-files.js";
 import { DiagnosticEvent, type TelemetryEvent } from "./contracts.js";
-import { EVENT_DIRECTORY, EVENT_FILENAME, MAX_LOG_BYTES, MAX_LOG_DAYS, MAX_LOG_FILES } from "./daily-events.js";
+import { EVENT_DIRECTORY, MAX_LOG_BYTES, MAX_LOG_DAYS } from "./daily-events.js";
 import { inspectRemoteEvent, type RejectionReason } from "./batch.js";
 
 export type UploadPositions = Record<string, number>;
@@ -12,19 +11,9 @@ export interface UploadQueueResult { pages: UploadPage[]; positions: UploadPosit
 
 /** 一次读取最多四批。每页持有独立游标快照，后页失败不能撤回已确认的前页。 */
 export async function uploadQueue(files: ProjectFiles, epoch: string, previous: UploadPositions, batchSize: number) {
-  const names: string[] = [];
+  const { names } = await eventFiles(files);
   let truncated = false;
-  try {
-    let inspected = 0;
-    for await (const entry of await opendir(await files.path(EVENT_DIRECTORY))) {
-      if (++inspected > MAX_LOG_FILES * 2) { truncated = true; break; }
-      if (!EVENT_FILENAME.test(entry.name)) continue;
-      if (names.length >= MAX_LOG_FILES) { truncated = true; break; }
-      names.push(entry.name);
-    }
-  } catch (error) { if (!hasCode(error, "ENOENT")) throw error; }
-  names.sort();
-  const positions = truncated ? { ...previous } : Object.fromEntries(names.filter(name => previous[name] !== undefined).map(name => [name, previous[name]!]));
+  const positions = Object.fromEntries(names.filter(name => previous[name] !== undefined).map(name => [name, previous[name]!]));
   const activeDays = new Set<string>();
   const pages: UploadPage[] = []; let batch: TelemetryEvent[] = [], discarded: LocalUploadRejection[] = [], invalid = 0;
   const flush = () => { pages.push({ events: batch, positions: { ...positions }, discarded }); batch = []; discarded = []; };

@@ -89,10 +89,11 @@ export class ProjectFiles {
     const tempPath = await this.path(temporary, true);
     const handle = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     try {
-      await handle.writeFile(content, "utf8");
-      await handle.sync();
-    } finally { await handle.close(); }
-    try {
+      // 写入、刷盘或关闭失败时也走外层清理，避免残留文件挤占诊断目录。
+      try {
+        await handle.writeFile(content, "utf8");
+        await handle.sync();
+      } finally { await handle.close(); }
       const target = await this.path(relative, true);
       if (previous === undefined) {
         try { await link(tempPath, target); } catch (error) {

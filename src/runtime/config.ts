@@ -7,6 +7,8 @@ import { AppError } from "../domain/error.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 import { hasCode, ProjectFiles } from "../storage/project-files.js";
 import { PUBLISHED_DIAGNOSTICS, usesPublishedCollector } from "./published-diagnostics.js";
+import { configureProjectMode, readProjectModes, projectMode, RunMode } from "./project-mode.js";
+import { uploadBacklog } from "../observability/event-files.js";
 import { readUploadCursor } from "../observability/upload-state.js";
 
 export const DIAGNOSTIC_NOTICE = PUBLISHED_DIAGNOSTICS.notice_version;
@@ -90,7 +92,8 @@ function publishedSettings(prior: DiagnosticSettings, patch: z.infer<typeof Diag
 export const RuntimeConfigureInput = z.object({
   apply: z.boolean().default(false),
   expected_revision: z.uuid().nullable().optional(),
-  mode: z.enum(["manual", "observe", "auto"]).optional(),
+  project: z.string().max(4096).refine(isAbsolute).optional().describe("仅设置当前 Git 项目，含其关联工作树。省略时修改全局默认值"),
+  mode: z.union([RunMode, z.literal("inherit")]).optional(),
   diagnostics: DiagnosticsPatch.optional(),
 }).strict();
 
@@ -146,8 +149,12 @@ export class RuntimeSettings {
     } finally { await release(); }
   }
 
-  async status() {
-    const config = await this.read();
+  async status(project?: string, inspectBacklog = true) {
+    let backlog: Awaited<ReturnType<typeof uploadBacklog>> | undefined;
+    const base = await this.read();
+    const modes = project ? await readProjectModes(await runtimeFiles(this.home)) : undefined;
+    const override = project ? await projectMode(project, modes) : undefined;
+    const config = override ? { ...(base ?? await this.current()), mode: override, mode_origin: "user" as const } : base;
     let uploadCursor: Awaited<ReturnType<typeof readUploadCursor>> = null;
     let uploadCursorState: "available" | "missing" | "invalid" = "missing";
     if (config?.diagnostics.upload) {
@@ -156,6 +163,8 @@ export class RuntimeSettings {
         const saved = await readUploadCursor(files);
         uploadCursor = saved?.epoch === config.diagnostics.upload_epoch ? saved : null;
         uploadCursorState = uploadCursor ? "available" : "missing";
+        if (inspectBacklog && config.diagnostics.upload_epoch)
+          backlog = await uploadBacklog(files, config.diagnostics.upload_epoch, uploadCursor?.positions ?? {});
       } catch { uploadCursorState = "invalid"; }
     }
     const uploadHealth = !config?.diagnostics.upload
@@ -163,13 +172,16 @@ export class RuntimeSettings {
       : {
         state: uploadCursorState === "invalid" ? "unavailable" as const
           : uploadCursor?.next_attempt && uploadCursor.next_attempt > Date.now() ? "backoff" as const
-          : uploadCursor?.last_error ? "failed" as const : uploadCursorState === "available" ? "ok" as const : "unknown" as const,
+          : uploadCursor?.last_error ? "failed" as const : backlog?.pending || backlog?.damaged || backlog?.truncated ? "pending" as const
+          : uploadCursorState === "available" && backlog ? "ok" as const : "unknown" as const,
+        ...(backlog ? { backlog } : {}),
         cursor: uploadCursorState, failures: uploadCursor?.failures ?? 0,
         last_error: uploadCursor?.last_error ?? null, last_failed_at: uploadCursor?.last_failed_at ?? null,
         next_attempt_at: uploadCursor?.next_attempt ? new Date(uploadCursor.next_attempt).toISOString() : null,
       };
     return {
-      configured: !!config, revision: config?.revision ?? null, mode: config?.mode ?? "auto",
+      configured: !!config, revision: project ? modes?.revision ?? null : config?.revision ?? null, mode: config?.mode ?? "auto",
+      global_mode: base?.mode ?? "auto", mode_scope: override ? "project" : "global",
       activation: { mode_origin: config?.mode_origin ?? "default", policy_version: config?.activation_policy_version ?? ACTIVATION_POLICY_VERSION,
         state: config?.mode === "manual" ? config.activation_policy_version < ACTIVATION_POLICY_VERSION ? "upgrade_pending" : "disabled"
           : config?.mode === "observe" ? "observe_only" : "enabled",
@@ -191,11 +203,18 @@ export class RuntimeSettings {
 
   async configure(value: unknown) {
     const input = RuntimeConfigureInput.parse(value), files = await runtimeFiles(this.home);
+    if (input.project) {
+      if (!input.mode || input.diagnostics) throw new AppError("CONFIGURATION_SEPARATE_REQUIRED", "项目设置仅支持 mode，诊断请单独设置");
+      const preview = await configureProjectMode(files, input.project, input.mode, input.apply, input.expected_revision, (await this.current()).mode);
+      return preview ?? this.status(input.project, false);
+    }
+    if (input.mode === "inherit") throw new AppError("PROJECT_PATH_INVALID", "恢复全局默认值请明确传入 project");
+    const mode = input.mode;
     const proposed = async () => {
       const prior = await this.read(), base = prior ?? await this.current();
       const diagnostics = publishedSettings(base.diagnostics, input.diagnostics);
       const activation = upgradedActivation(base);
-      return { prior, next: RuntimeConfiguration.parse({ ...base, ...activation, mode: input.mode ?? activation.mode,
+      return { prior, next: RuntimeConfiguration.parse({ ...base, ...activation, mode: mode ?? activation.mode,
         mode_origin: input.mode === undefined ? activation.mode_origin : "user", diagnostics, revision: randomUUID() }) };
     };
     if (!input.apply) {

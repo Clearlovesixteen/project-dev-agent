@@ -91,7 +91,7 @@ export class TaskInputFailures {
       guidance_v1: { ...structured, ...(planIssues.length ? { plan_issues: planIssues } : {}), ...(duplicate ? { repeated_failure: true } : {}) } } };
   }
 
-  diagnose(name: string, input: unknown, error: z.ZodError): ToolResult {
+  diagnose(name: string, input: unknown, error: z.ZodError, schema?: z.ZodObject): ToolResult {
     const duplicate = this.repeated(name, input, "WIRE_INPUT_INVALID");
     const fields = [...new Set(error.issues.map(issue => issue.path.map(part => typeof part === "number" ? "[]" : String(part)).join(".") || "arguments"))].slice(0, 12);
     const code = duplicate ? "TASK_INPUT_RETRY_STOPPED" : "TASK_INPUT_INVALID";
@@ -101,11 +101,11 @@ export class TaskInputFailures {
     const compact = compactGuidance(input);
     const issues = compact ? wireReferenceIssues(error, input) : [];
     // 完整与紧凑回执都要在首行指出可修正的字段；结构化详情仅供紧凑视图使用。
-    const fieldIssues = inputFieldIssues(error, input);
+    const fieldIssues = inputFieldIssues(error, input, schema);
     const planIssues = compact ? independentPlanIssues(input) : [];
     const contract = compact ? this.contractReference(name, input, hint) : undefined;
     const instruction = contract?.contract_state === "reference" ? "按本会话已取得的契约修正所列字段。" : hint;
-    return { outcome: "error", code, data: { fields, retry_same_input: false, ...(compact ? { guidance_v1: { action: "repair_input", tool: name, ...contract,
+    return { outcome: "error", code, data: { fields, retry_same_input: false, ...(!compact ? { field_issues: fieldIssues } : {}), ...(compact ? { guidance_v1: { action: "repair_input", tool: name, ...contract,
       fields, field_issues: fieldIssues, retry_same_input: false, ...(planIssues.length ? { plan_issues: planIssues } : {}),
       ...(issues.length ? { reference_issues: issues } : {}) } } : {}) }, diagnostics: [{ code,
       message: (duplicate ? "重复的无效请求已停止。 " : "") + fieldIssueMessage(fieldIssues[0]) + instruction + " 仅在修正参数后重新提交。" }] };

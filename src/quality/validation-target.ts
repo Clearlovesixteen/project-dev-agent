@@ -123,6 +123,9 @@ export async function resolveValidationTargets(
       const item = criteria.find((value) => (typeof value === "string" ? value === id : value.id === id));
       return criterionDefinition(item ?? id);
     });
+    // 只有业务场景绑定交给独立复核，验收描述、需求映射、命令及其来源仍属于运行依据。
+    const executable = acceptance.map(parts => parts.length === 4 ? [parts[0], parts[1], null, parts[3]] : parts);
+    proofs["@execution/" + check.id] = digest(JSON.stringify([check, selected, executable]));
     proofs["@target/" + check.id] = digest(JSON.stringify([check, selected]));
     proofs[check.id] = digest(JSON.stringify([check, selected, acceptance]));
   }

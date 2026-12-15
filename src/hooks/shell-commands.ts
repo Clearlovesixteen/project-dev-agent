@@ -40,6 +40,22 @@ function gitCommand(args: string[]): CommandClass {
   return ["add", "commit", "reset", "restore", "checkout", "merge", "rebase", "cherry-pick", "clean", "apply"].includes(action) ? "write" : "unknown";
 }
 
+/** 仅白名单化常见本机监听和健康探测，禁止 lsof 设备缓存、curl 配置、上传、落盘和跳转。 */
+function localProbe(name: string, args: string[]) {
+  const port = (text?: string) => !!text && /^[1-9]\d{0,4}$/.test(text) && Number(text) <= 65535;
+  if (name === "lsof") {
+    const selector = args.filter(arg => arg.startsWith("-i"));
+    return selector.length === 1 && port(selector[0]!.match(/^-i(?:TCP)?:([0-9]+)$/)?.[1])
+      && args.every(arg => arg === selector[0] || /^-[nPta]+$/.test(arg) || arg === "-sTCP:LISTEN");
+  }
+  // -q 必须是第一项，避免 ~/.curlrc 将表面上的 GET 改成写文件或其他请求。
+  if (name === "curl" && args[0] === "-q") {
+    const url = args.at(-1)?.match(/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]+)\/(?:api\/)?healthz?\/?$/);
+    return port(url?.[1]) && args.slice(1, -1).every(arg => /^-[sfSI]+$/.test(arg) || ["--silent", "--show-error", "--fail", "--head"].includes(arg));
+  }
+  return false;
+}
+
 /** 这里只核对少量已知能力与危险选项；未知程序、表达式和执行扩展仍交修改准备检查。 */
 export function commandCapability(words: ShellWord[], dialect: ShellDialect): CommandClass {
   if (!words[0]) return "unknown";
@@ -55,6 +71,7 @@ export function commandCapability(words: ShellWord[], dialect: ShellDialect): Co
   }
   if (["node", "npm", "pnpm", "yarn", "git"].includes(name) && ["--version", "-v"].includes(args[0] ?? "")) return "read_only";
   if (name === "git") return gitCommand(args);
+  if (dialect === "posix" && words[0].value === name && localProbe(name, args)) return "read_only";
   // 目录用量统计与把归档成员打印到 stdout 均无须写入任务；其他解压模式仍交给写入检查。
   if (dialect === "posix" && name === "du")
     return options.every(arg => !arg.startsWith("-") || /^-[ashkmx]+$/.test(arg)) ? "read_only" : "unknown";

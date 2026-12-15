@@ -38,10 +38,10 @@ import { runValidation } from "./quality/validation-runner.js";
 const HELP = `project-dev-agent — Codex 插件 v${VERSION}
 
 可用命令：
-  runtime status
+  runtime status [--project <Git 根目录>]
     查看自动上下文模式及诊断开关；不会返回写入凭证。
   runtime configure --file <设置JSON>
-    预览或保存运行设置。mode 为 manual/observe/auto，保存需要 apply 和 expected_revision。
+    预览或保存运行设置。mode 为 manual/observe/auto，保存需要 apply 和 expected_revision。仅当前项目传 project，恢复继承时传 mode=inherit。
   insights report [--days <1-30>] [--output <新HTML文件>]
     插件维护者生成本地诊断，包含问题聚类、链路和覆盖限制，不增加普通用户步骤。
   insights issues [--days <1-30>]
@@ -182,7 +182,7 @@ async function main(): Promise<void> {
   if (positionals.length === 2 && positionals[0] === "runtime") {
     const settings = new RuntimeSettings();
     await settings.upgradeActivation();
-    if (positionals[1] === "status") print(await settings.status());
+    if (positionals[1] === "status") print(await settings.status(values.project));
     else if (positionals[1] === "configure" && values.file) print(await settings.configure(JSON.parse(await readContractFile(values.file))));
     else throw new Error("runtime 支持 status，或 configure --file <设置JSON>");
     return;

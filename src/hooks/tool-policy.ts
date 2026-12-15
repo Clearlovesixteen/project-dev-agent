@@ -104,14 +104,17 @@ export function shellWritePaths(input: NativeHookInput): string[] | null | undef
     }
     if (["cp", "mv", "copy-item", "move-item"].includes(name)) {
       const values = segment.slice(1).filter(value => !value.startsWith("-"));
-      if (values.length < 2) return undefined;
+      if (values.length !== 2 || segment.some(value => /^(-t|--target-directory)/.test(value))) return undefined;
+      // 移动同时移除原文件，两个位置均须属于本次范围；复制只改目标。
+      if (name === "mv" || name === "move-item") paths.push(values[0]!);
       paths.push(values.at(-1)!);
       continue;
     }
     if (["rm", "rmdir", "touch", "mkdir", "tee", "set-content", "add-content", "out-file", "remove-item", "new-item", "rename-item", "set-item", "clear-content"].includes(name)) {
       const values = segment.slice(1).filter(value => !value.startsWith("-"));
       if (!values.length) return undefined;
-      paths.push(...(name === "tee" ? values.slice(-1) : values));
+      // tee 可以同时写入多个目标，不能只审查最后一个。
+      paths.push(...values);
       continue;
     }
     if (name === "sed") {

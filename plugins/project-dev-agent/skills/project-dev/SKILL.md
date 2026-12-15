@@ -26,9 +26,11 @@ description: 结合项目已有实现、来源支持的业务模型和历史约�
 3. 沿用 PRD/SDD 的来源和验收，一次提交已确定的实现选择。自动任务使用宿主 interaction，重试复用 operation_id。沿用同一任务时用 `task_check(mode:"resume")` 核对归属，保留正在开发的源文件范围。使用 `response_view:"compact"` 获取 ID 与最新修订号。失败时合并处理 `field_issues`、`plan_issues` 及范围冲突。修订业务计划后核对回执的 `business_plan_status`，只有 `saved` 表示本次计划已保存，`retained` 表示沿用原计划，`not_recorded` 表示尚无已保存计划。
    声明业务规则有变化时，在首次修改实现前保存草案和业务计划。旧任务返回 `review_late_business_plan` 时，沿用原任务，按完整 `task_check` 核对差异、来源和验收。运行覆盖各场景的 Node Test 或本项目 Playwright 命名检查。单独提交当前 `review_snapshot` 和 `business_plan_recovery.scenarios`，每项填写 `acceptance_id`、`check_id`、`test_file` 和 `test_name`。多个场景共用一条 Playwright 用例时，阅读测试源码，用不同的 `assertion_line` 对应各自实际通过的断言。逐项复核 `additional_paths` 中的文件。如有 `supporting_edits_required`，阅读同文件符号外差异，将两端指纹、理由和对应验收填入 `supporting_edits`。取得当前快照的事后复核回执后再执行 `project_model_apply`。
 4. 业务建模按能力逐步补齐稳定实体、别名、规则和关系，区分当前行为 / 预期要求 / 推断。关联跨模块时尽量指向具体规则。摘要只是导航，详情中的条件、异常与证据必须核对；模型不是授权。
-5. 执行真实验证并检查关联改动，满足原关闭条件后结束；保留无法验证项，不把注入、回执、文件变化或测试启动当作验证通过。
+5. 更新后立即需要完整审查时，合并使用 `task_update(response_view:"compact",review_after_update:true)`。先核对更新结果，再看 `data.review` 的独立状态、阻塞项和快照。更新已成功时不要重放。单独收尾用 `task_check(response_view:"compact")`，需要原文、完整依据或关联详情再读 full。执行真实验证并检查关联改动，满足原关闭条件后结束；保留无法验证项，不把注入、回执、文件变化或测试启动当作验证通过。
 
 默认中文。按职责模块化，按实际变化点选择设计模式，注释解释职责、边界和关键依据；凡新增或修改代码，必须同步补充或修正必要注释，不能提交无注释的新增逻辑。组件依次评估组件库、项目沉淀组件、自行实现，细则见 [生码约束](references/generation-rules.md)。
+
+同一宿主会话的子执行者先独立查询项目依据，再用 `task_check(mode:"resume")` 续接。返回 `collaboration.role=contributor` 时，仅修改主任务清单中的明确目标。范围调整、验证、任务管理和合并恢复由主会话处理。不要冒用其他身份。
 
 不同仓库独立。同一 Git common-dir 的工作树共享该公共目录下 `project-dev-agent/` 的业务快照，任务、历史、结构索引和验证分别维护。开工按当前代码证据读取适用快照；`ambiguous` 表示先核对候选和当前实现，确认后再提交修订。同一需求跨工作树续做或拆成 UI/API/测试时复用已经核实的需求组关联，由 Agent 填写。
 

@@ -26,7 +26,7 @@ export const MapSchema = z.object({
 }).strict();
 export type ProjectMap = z.infer<typeof MapSchema>;
 export const ScanInput = z.object({}).strict();
-export const ContextInput = z.object({ query: z.string().trim().max(2_000).default(""), paths: z.array(ConcretePath).max(30).default([]),
+export const ContextInput = z.object({ query: z.string().trim().max(2_000).default(""), paths: z.array(ConcretePath).max(30).default([]).describe("每次最多 30 条路径，超出时分组查询"),
   task_id: IdSchema.optional().describe("紧凑实现视图中可传本聊天已知的活跃任务 ID，以便核对已登记的修改、保护和测试位置"),
   view: z.enum(["compact", "full"]).default("full").describe("日常实现查询使用 compact，只展开命中来源与模型入口；full 保留完整查询结构"),
   modules: z.array(z.string().max(200)).max(20).default([]), limit: z.number().int().min(1).max(20).default(10),

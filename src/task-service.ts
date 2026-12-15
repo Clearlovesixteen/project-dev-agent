@@ -25,6 +25,7 @@ import {
   implementationReviewActions,
   assertImplementationBasis,
 } from "./quality/implementation-basis.js";
+import { unverifiedBusinessChecks } from "./quality/scenarios.js";
 import { criterionDefinition } from "./quality/validation-target.js";
 import { currentValidationChecks, recordValidationPlan } from "./quality/validation-plan.js";
 import { recordBusinessPlan } from "./quality/business-plan.js";
@@ -51,7 +52,7 @@ import {
   assertBusinessAcceptance,
 } from "./quality/review.js";
 import { createHash, randomUUID } from "node:crypto";
-import { assertTaskOwner, currentInteraction, interactionOwner } from "./workflow/interaction.js";
+import { assertTaskOwner, currentInteraction, interactionOwner, isTaskCollaborator } from "./workflow/interaction.js";
 import { validateSpecification } from "./requirements/spec-input.js";
 import { z } from "zod";
 import { AppError } from "./domain/error.js";
@@ -172,6 +173,8 @@ function reviewBlockers(input: {
   basisCode?: string;
   reuseCode?: string;
   businessPlanCode?: string;
+  missingScenarios: string[];
+  staleBusiness: string[];
   executionCode?: string;
   deltaCode?: string;
   policyCodes: string[];
@@ -199,7 +202,13 @@ function reviewBlockers(input: {
     code: input.reuseCode, stage: "reuse", action: "review_project_reuse", tool: "task_update",
     message: "请求层复用检查未完成；先确认项目已有请求封装、调用入口和覆盖范围，再提交复用结论。",
   });
+  if (input.staleBusiness.length) add({
+    code: "BUSINESS_CHECK_STALE", stage: "business_plan", action: "review_business_checks", tool: "task_update",
+    message: "按当前规则来源、场景指纹和快照核对已绑定验收，缺少模型时先核对项目索引。",
+    details: { acceptance_ids: input.staleBusiness },
+  });
   if (input.businessPlanCode === "BUSINESS_PLAN_RECOVERY_REQUIRED") add({
+    ...(input.missingScenarios.length ? { details: { missing_scenario_ids: input.missingScenarios } } : {}),
     code: input.businessPlanCode, stage: "business_plan", action: "review_late_business_plan", tool: "task_update",
     message: "在原任务核对本次差异、来源和验收，执行每个业务场景对应的命名测试，再单独提交 review_snapshot 和 business_plan_recovery。",
   });
@@ -769,7 +778,7 @@ export class TaskService {
               request.business_deltas,
             );
           }
-          // 明确修订验收后，沿用已经核实的原命令重新绑定验收定义，旧通过收据随之失效。
+          // 重新绑定验收定义；只有独立运行指纹仍一致时才能沿用原命令结果，语义验收另行核对。
           const previousPlan = plans?.at(-1);
           const changedCriteria = request.acceptance_criteria && JSON.stringify(request.acceptance_criteria.map(criterionDefinition))
             !== JSON.stringify(current.acceptance_criteria.map(criterionDefinition));
@@ -1044,7 +1053,10 @@ export class TaskService {
           diagnostics: [],
         };
       const task_id = task.id;
-      if (!request.task_id || request.mode === "resume") assertTaskOwner(task);
+      // 协作只放宽读取主任务，不变更归属、基线、生命周期或正式验收权限。
+      const collaborator = task.phase === "active" && !task.workspace_baseline?.merge_recovery && isTaskCollaborator(task);
+      const collaboration = collaborator ? { collaboration: { role: "contributor", task_control: "owner_only", writes: "planned_paths_only" } } : {};
+      if (!collaborator && (!request.task_id || request.mode === "resume")) assertTaskOwner(task);
       if (task.repo_identity !== this.binding.repo_identity)
         throw new AppError("TASK_BINDING_MISMATCH", "该任务属于其他仓库");
       // 续接只确认任务、归属与当前基线；冲突恢复任务允许仍存在已登记的冲突。
@@ -1058,7 +1070,7 @@ export class TaskService {
         };
         await assertBaseline(this.binding, task);
         return { outcome: "ok", code: "TASK_CONTINUATION_READY", data: {
-          mode: "resume", task_id, revision: task.revision, phase: task.phase, requirement: task.requirement,
+          mode: "resume", task_id, revision: task.revision, phase: task.phase, requirement: task.requirement, ...collaboration,
           task_kind: task.workspace_baseline?.merge_recovery ? "merge_recovery" : "development",
           planned_paths: task.change_items.filter(item => item.action === "modify").map(item => item.target_path),
           quality_checked: false,
@@ -1162,7 +1174,11 @@ export class TaskService {
         businessAssessmentReview(this.binding, task),
         qualityReview(this.binding, task, changed, snapshot),
       ]);
+      // 命令通过只证明执行结果。业务绑定是否有效与关闭门禁使用同一份逐项核对逻辑。
+      const checks = "business_checks" in quality ? quality.business_checks : undefined;
+      const staleBusiness = unverifiedBusinessChecks(task, snapshot, checks).filter(id => !acceptance.includes(id));
       const reviewed =
+        staleBusiness.length === 0 &&
         (!requirements.required || requirements.state === "checked") &&
         (!business_assessment.required ||
           business_assessment.state === "checked") &&
@@ -1222,8 +1238,9 @@ export class TaskService {
           executionCode ??
           deltaCode ??
           policyCode ??
-          "REVIEW_INCOMPLETE";
+          (staleBusiness.length ? "BUSINESS_CHECK_STALE" : "REVIEW_INCOMPLETE");
       const blockers = reviewed ? [] : reviewBlockers({
+        staleBusiness, missingScenarios: checks?.pending_adopted_ids ?? [],
         outdated,
         ...(basisCode ? { basisCode } : {}),
         ...(reuseCode ? { reuseCode } : {}),
@@ -1244,7 +1261,7 @@ export class TaskService {
           task_id,
           revision: task.revision,
           phase: task.phase,
-          baseline_head: task.baseline_head,
+          baseline_head: task.baseline_head, ...collaboration,
           ...(task.workspace_baseline?.merge_recovery ? { merge_recovery: {
             state: (await assertMergeRecovery(this.binding, task.workspace_baseline.merge_recovery)).completed ? "committed" : "resolved_uncommitted",
             limitation: "恢复检查只核对冲突解决与任务验收；未提交状态不代表已经提交或完成上线。",

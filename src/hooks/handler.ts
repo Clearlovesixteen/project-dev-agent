@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { PluginSettings } from "../plugin-settings.js";
 import { ACTIVATION_POLICY_VERSION, RuntimeConfiguration, RuntimeSettings } from "../runtime/config.js";
+import { scopedHookMode } from "./scoped-mode.js";
 import { initializePluginRuntime } from "../runtime/startup.js";
 import { DiagnosticWriter, type DiagnosticRecordInput } from "../observability/writer.js";
 import { hasCode } from "../storage/project-files.js";
@@ -49,7 +50,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
   const runtime = await initializePluginRuntime(settings.home);
   // 配置损坏或被其他进程暂时锁定时，启动器会保留原文件并返回不可用状态。
   // 钩子此时使用一次性的保守快照，避免把配置故障变成宿主异常，也不擅自写回设置。
-  const config = runtime.config ?? RuntimeConfiguration.parse({
+  const config = runtime.config ? { ...runtime.config } : RuntimeConfiguration.parse({
     schema_version: 1,
     revision: randomUUID(),
     mode: "manual",
@@ -96,6 +97,12 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
   try {
     guard();
     diagnostic.stage = "runtime";
+    // 显式 MCP 调用独立于自动模式。只对原生工具和会话入口解析项目设置。
+    if (runtime.config && !ownTool) {
+      stage = "scope";
+      const policy = await scopedHookMode(settings.home, input, workdir, write, config.mode);
+      project = policy.project; config.mode = policy.mode;
+    }
     automatic = config.mode === "auto"; control.onMode?.(config.mode);
     await record("hook.received", event);
     if (automatic) await observeCommandDecision(input, decision, home, { ...correlation, context: diagnostic, enabled: true, configuration: config });
@@ -104,7 +111,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
       if (automatic) {
         try {
           diagnostic.stage = "scope";
-          project = await hookProject(input.cwd); const scope = await new PluginSettings(settings.home).bind(project, value => Object.assign(diagnostic, value));
+          project ??= await hookProject(input.cwd); const scope = await new PluginSettings(settings.home).bind(project, value => Object.assign(diagnostic, value));
           const participation = await new ParticipationStore(settings.home).status(project, interaction, scope.branch);
           const incomplete = ["check_required", "incomplete", "write_in_progress"].includes(participation.state);
           diagnostic.stage = "ready"; diagnostic.decision = incomplete ? "incomplete" : "allow"; diagnostic.required_action = incomplete ? "check_task" : "none";
@@ -120,6 +127,15 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
       await record("hook.finished", { ...event, ...(project ? { project } : {}), duration: performance.now() - started });
       return await complete(warning ? { systemMessage: warning } : {});
     }
+    // 本插件 MCP 仍负责自己的范围和修订号校验；仅补原生身份，不让初始化被门禁自身阻塞。
+    if (input.hook_event_name === "PreToolUse" && ownTool) {
+      const requested = toolArguments(input)?.project;
+      const output = nativeToolIdentity(input, typeof requested === "string" ? requested : input.cwd, interaction) ?? {};
+      const denied = (output.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision === "deny";
+      diagnostic.stage = "owner"; diagnostic.decision = denied ? "deny" : "allow"; diagnostic.required_action = denied ? "review_runtime" : "none";
+      await record("hook.finished", { ...event, duration: performance.now() - started, outcome: denied ? "incomplete" : "ok", reason: denied ? "MCP_IDENTITY_REJECTED" : "MCP_IDENTITY_LINKED" });
+      return await complete(output);
+    }
     if (config.mode === "manual") {
       const pending = config.activation_policy_version < ACTIVATION_POLICY_VERSION;
       diagnostic.decision = pending ? "degraded" : "skip"; diagnostic.required_action = pending ? "review_runtime" : "none";
@@ -132,16 +148,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
       diagnostic.decision = "skip"; diagnostic.required_action = "none";
       await record("hook.finished", { ...event, outcome: "skipped", reason: "OBSERVE_ONLY", duration: performance.now() - started }); return await complete({});
     }
-    // 本插件 MCP 仍负责自己的范围和修订号校验；仅补原生身份，不让初始化被门禁自身阻塞。
-    if (input.hook_event_name === "PreToolUse" && ownTool) {
-      const requested = toolArguments(input)?.project;
-      const output = nativeToolIdentity(input, typeof requested === "string" ? requested : input.cwd, interaction) ?? {};
-      const denied = (output.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision === "deny";
-      diagnostic.stage = "owner"; diagnostic.decision = denied ? "deny" : "allow"; diagnostic.required_action = denied ? "review_runtime" : "none";
-      await record("hook.finished", { ...event, duration: performance.now() - started, outcome: denied ? "incomplete" : "ok", reason: denied ? "MCP_IDENTITY_REJECTED" : "MCP_IDENTITY_LINKED" });
-      return await complete(output);
-    }
-    stage = "scope"; diagnostic.stage = "scope"; project = await hookProject(workdir);
+    stage = "scope"; diagnostic.stage = "scope"; project ??= await hookProject(workdir);
     let targets: string[] | undefined;
     let targetResolution: "known" | "unknown" | "not_applicable" = "not_applicable";
     if (write === "patch") {

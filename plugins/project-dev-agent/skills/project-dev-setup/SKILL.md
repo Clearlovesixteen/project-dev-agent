@@ -7,7 +7,7 @@ description: 查看 Project Dev Agent 的版本与项目配置，按用户要求
 
 这是可选设置流程。日常开发使用 `project-dev`，首次调用 `project_prepare` 会自动初始化当前 Git 仓库，无需预先执行此命令。默认用中文说明状态和处理结果，命令、参数及路径保持原样。
 
-调用本插件的 `plugin_status`，读取运行版本、持久配置路径和允许的工作目录。配置保存在插件缓存之外，更新后无需重选相同目录。用户仅查询版本或配置时，报告后结束，不初始化或更改。
+只查当前项目模式时向 `plugin_status` 传当前 Git 绝对根目录 `project`，以 `runtime.mode`、`mode_scope` 和 `global_mode` 区分实际值与默认值。查版本、全局状态或诊断时省略 `project`。调用本插件的 `plugin_status`，读取运行版本、持久配置路径和允许的工作目录。配置保存在插件缓存之外，更新后无需重选相同目录。用户仅查询版本或配置时，报告后结束，不初始化或更改。
 
 用户仅要求开关诊断时，直接调整运行配置，不初始化业务仓库或改变接入模式。`plugin_configure` 只传 `runtime`、`apply` 和当前配置 `expected_revision`，省略 workspace；runtime 内使用实际运行修订号。未配置项目时 expected_revision 为 null。也可使用本文末尾的 CLI `runtime configure`；不能为了关闭上报先要求用户接入项目。
 
@@ -29,7 +29,9 @@ description: 查看 Project Dev Agent 的版本与项目配置，按用户要求
 
 ## 自动辅助与诊断设置
 
-新安装默认 `auto`。从 0.13.3 或更早版本升级后，首次加载 MCP 或已信任钩子会将旧 manual 自动迁移为 auto（包含旧版明确保存的 manual），无需使用者手动切换。迁移记录 activation_policy_version，只执行一次；迁移后用户主动切回 manual 的设置会保留。旧 auto / observe 保持模式，保留诊断关闭选择和项目记录；旧工作范围按上文逐项目策略迁移。迁移未完成时状态为 upgrade_pending，核对配置权限或活跃锁后由下次启动重试，不要求用户另行开启。宿主仍须信任包含 PreToolUse/PostToolUse 的五类钩子，插件不能代写信任。用户此后明确调整模式时，用 plugin_status.data.runtime 读取修订号，在原 workspace 上用 plugin_configure.runtime 保存。observe 不注入或阻断；manual 关闭自动参与。根 apply 控制预览/应用，runtime.expected_revision 用实际运行修订号，仅尚无配置时为 null。工作范围与运行策略分别保存，不假装跨文件事务。
+新安装默认 `auto`。从 0.13.3 或更早版本升级后，首次加载 MCP 或已信任钩子会将旧 manual 自动迁移为 auto（包含旧版明确保存的 manual），无需使用者手动切换。迁移记录 activation_policy_version，只执行一次；迁移后用户主动切回 manual 的设置会保留。旧 auto / observe 保持模式，保留诊断关闭选择和项目记录；旧工作范围按上文逐项目策略迁移。迁移未完成时状态为 upgrade_pending，核对配置权限或活跃锁后由下次启动重试，不要求用户另行开启。宿主仍须信任包含 PreToolUse/PostToolUse 的五类钩子，插件不能代写信任。observe 仅观察，manual 关闭自动开发流程。用户显式调用本插件项目工具时仍需核验宿主身份。
+
+仅调整当前项目时，向 `plugin_configure` 传 `runtime.project` 和 `runtime.mode`，省略 workspace 与诊断。先预览，用返回的 `data.expected_revision` 和 `data.runtime.expected_revision` 分别填入外层和 runtime 内层修订号，再传根 `apply:true` 保存。当前仓库的所有关联工作树共用模式，独立克隆分别设置。传 `mode:"inherit"` 撤销项目设置。只有用户希望修改全局默认值时才省略 `runtime.project`。全局设置与项目设置使用独立修订号。
 
 `runtime.activation` 只说明策略，不代表钩子已信任。当前项目调用 `project_prepare` 查看 `participation.current_turn_observed`、`guard_observed` 和任务恢复信息；缺少宿主身份或实际记录时报告未观测，不把安装成功当生效。关闭诊断不关闭必要的本地参与状态；关闭自动检查使用 manual。
 
@@ -41,4 +43,4 @@ description: 查看 Project Dev Agent 的版本与项目配置，按用户要求
 
 用户要求启用或停用上报时，在当前 runtime 修订上预览并应用 `diagnostics: { upload: true }` 或 `diagnostics: { upload: false }`。清理旧接收地址由插件自动完成。
 
-MCP 不可见时，从实际插件根运行 `node <根>/runtime/cli.mjs runtime status` 或 `runtime configure --file <私有设置JSON>`，不要手工覆盖设置文件，不把凭证写进共享仓库。配置 JSON 的 apply/expected_revision 约定与 MCP 一致。开发者自己使用 insights report/issues/trace；普通用户没有报告任务。
+MCP 不可见时，从实际插件根运行 `node <根>/runtime/cli.mjs runtime status [--project <Git 根目录>]` 或 `runtime configure --file <私有设置JSON>`，不要手工覆盖设置文件，不把凭证写进共享仓库。配置 JSON 的 apply/expected_revision 约定与 MCP 一致。开发者自己使用 insights report/issues/trace；普通用户没有报告任务。

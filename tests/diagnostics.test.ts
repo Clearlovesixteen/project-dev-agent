@@ -2,7 +2,8 @@ import { PUBLISHED_DIAGNOSTICS } from "../src/runtime/published-diagnostics.js";
 import { capturePublishedUpload } from "./helpers/published-collector.js";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, writeFile, mkdir, symlink, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { utimes, readdir, mkdtemp, readFile, writeFile, mkdir, symlink, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
@@ -181,4 +182,36 @@ test("错误确认不推进队列并进入退避；关闭后重新启用只发�
   assert.equal((accepted[0] as { reason_code: string }).reason_code, "NEW_EPOCH");
   const recoveredHealth = (await settings.status()).diagnostics.upload_health;
   assert.equal(recoveredHealth.state, "ok"); assert.equal(recoveredHealth.last_error, null);
+});
+
+test("超过 160 个临时文件不漏掉优先日志，健康检查只读，清理避开新文件、锁和链接", async t => {
+  const root = await home(t), settings = new RuntimeSettings(root), writer = new DiagnosticWriter(root);
+  await settings.configure({ apply: true, expected_revision: null, diagnostics: { upload: true, notice_version: DIAGNOSTIC_NOTICE } });
+  const directory = join(root, "project-dev-agent/telemetry/events");
+  await mkdir(directory, { recursive: true });
+  const temp = () => ".write-" + randomUUID() + ".tmp";
+  const old = Array.from({ length: 208 }, temp), recent = temp(), linked = temp();
+  for (const name of old) {
+    await writeFile(join(directory, name), "temp"); await utimes(join(directory, name), 1, 1);
+  }
+  await writeFile(join(directory, recent), "active");
+  await symlink(join(directory, recent), join(directory, linked));
+  await writeFile(join(directory, "2099-01-01.jsonl.lock"), "lock");
+  await writer.record("health.checked");
+  const seed = (await writer.read()).events[0]!;
+  const name = seed.occurred_at.slice(0, 10) + ".priority.jsonl";
+  await writeFile(join(directory, name), JSON.stringify({ ...seed, event_id: randomUUID() }) + "\n");
+  const epoch = (await settings.current()).diagnostics.upload_epoch!;
+  const first = await settings.status();
+  assert.equal(first.diagnostics.upload_health.state, "pending");
+  assert.equal(first.diagnostics.upload_health.backlog?.priority, 1);
+  assert.equal(first.diagnostics.upload_health.cursor, "missing");
+  assert.equal((await writer.read()).events.length, 2);
+  const queue = await uploadQueue(await runtimeFiles(root), epoch, {}, 50);
+  assert.equal(queue.pages[0]?.events.length, 2);
+  assert.equal(queue.positions[name], 1);
+  assert.equal(await writer.prune(), true);
+  const left = await readdir(directory);
+  assert.ok([recent, linked, name, "2099-01-01.jsonl.lock"].every(item => left.includes(item)));
+  assert.ok(!old.some(item => left.includes(item)));
 });

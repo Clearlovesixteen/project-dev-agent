@@ -98,7 +98,7 @@
 
 根据实施上下文列出受影响入口和测试。范围有疑问时读取 `task_check` 的 `quality.impact` 并核对相关项。范围明确时直接实施，收尾执行完整核验。
 
-`task_check` 默认只返回少量重点场景和关联位置；有截断时，通过 `project_context` 的模型详情及 `rule_ids` 分批读取规则和完整业务场景，不能把首批结果当作全部覆盖。
+`task_check` 优先完整核对已采用规则。事后复核核对 `pending_adopted_ids` 和 `missing_scenarios` 中的每个缺口。普通任务仅强制显式绑定场景。若只变更业务绑定且运行依据和快照完全匹配，可保留 `execution_reused` 的命令结果，仍需实际复核新绑定。探索性建议有截断时，通过 `project_context` 的模型详情及 `rule_ids` 分批读取规则和完整业务场景，不能把首批结果当作全部覆盖。
 
 读取 `quality.business_checks`，围绕当前需求选择正常、条件成立/不成立的边界及异常场景，核实实际预期，再写入已有 `acceptance_criteria`。采用场景时原样附其 `business_check`；不批量复制所有建议，也不把推断当作已确认预期。可复用项目现有测试，必要时补有业务意义的测试，避免与实现逐行对应。`available_validation_scripts` 仅提示已声明的检查入口；先阅读脚本与项目包管理器，再选择和执行，不盲目执行仓库字符串。
 
@@ -106,7 +106,7 @@
 
 需求会改变业务行为时，先读取当前模型和依据，在任务中追加 `business_deltas`，保存真实需求来源与旧规则指纹。增强写入支持无旧模型的新业务，使用 `base_revision:0` 与 `new_model`，由服务保存空前镜像。完整参数、修改边界与测试步骤见[结构化业务任务](understanding-inputs.md#结构化业务任务)。
 
-草案的正常、边界、例外或退役场景由 `task_check.quality.business_delta` 返回。将实际场景的 `business_delta_check` 绑定足够的原验收项，再在当前代码上核验。需要额外验收时由 Agent 自动补充，不让用户填写。参数及恢复流程见[业务变更说明](understanding-inputs.md)。
+草案的正常、边界、例外或退役场景由完整的 `task_check(response_view:"full")` 返回。单次 `project_context` 最多 30 条路径，单规则 `project_model_apply` 最多 10 项必要来源，确保全部引用有依据。将实际场景的 `business_delta_check` 绑定足够的原验收项，再在当前代码上核验。需要额外验收时由 Agent 自动补充，不让用户填写。参数及恢复流程见[业务变更说明](understanding-inputs.md)。
 
 实现、真实检查和场景验收完成后，提交独立核对过的当前代码来源与 `observed_rule`，调用 `project_model_apply` 发布模型；删除也要核对停用证据及残留关系。预期不会自动升级为当前行为。先发布成功，再核对回执与当前快照，最后关闭任务。模型修订或旧模型迁移冲突时，保留旧记录和冲突候选，读取双方来源并人工核对；不自动合并业务规则或另一工作树代码。核对后才能修订草案重试，不能只追随最新修订。方案变化保留旧草案和回执，不通过直接改模型规避本次验收。
 

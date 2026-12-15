@@ -113,6 +113,9 @@ test("shell 写入只在目标可静态确认时进入文件范围核对", () =>
   const input = (command: string) => ({ hook_event_name: "PreToolUse" as const, cwd: "/work/sample", session_id: "shell-target", tool_name: "Bash", tool_input: { command } });
   assert.deepEqual(shellWritePaths(input("sed -i 's/a/b/' src/index.js")), ["src/index.js"]);
   assert.deepEqual(shellWritePaths(input("cp src/a.js src/b.js")), ["src/b.js"]);
+  assert.deepEqual(shellWritePaths(input("mv src/a.js src/b.js")), ["src/a.js", "src/b.js"]);
+  assert.deepEqual(shellWritePaths(input("tee src/a.js src/b.js")), ["src/a.js", "src/b.js"]);
+  assert.equal(shellWritePaths(input("mv a.js b.js src")), undefined);
   assert.deepEqual(shellWritePaths(input("rm -f src/a.js")), ["src/a.js"]);
   for (const command of ["git reset --hard HEAD", "git clean -fd", "git checkout -- .", "git restore -- src/index.js",
     "git apply change.patch", "git merge feature", "git rebase main", "git cherry-pick abc123", "git revert abc123", "git stash pop"])
@@ -120,4 +123,14 @@ test("shell 写入只在目标可静态确认时进入文件范围核对", () =>
   assert.equal(shellWritePaths(input("git add src/index.js")), null);
   assert.deepEqual(shellWritePaths(input("git status --short; rm -f src/a.js")), ["src/a.js"]);
   assert.equal(shellWritePaths(input("node -e 'writeFile()'")), undefined);
+});
+
+test("本机监听探测和明确禁用外部配置的健康查询只读，写入和动态选项仍受保护", () => {
+  for (const command of ["lsof -nP -iTCP:4177 -sTCP:LISTEN", "lsof -t -i:5177", "curl -q -fsS http://127.0.0.1:5177/health"])
+    assert.equal(kind(command), undefined, command);
+  for (const command of ["lsof -nP -iTCP:70000", "lsof -iTCP:5177 -Dutmp", "lsof -t -i:5177 | xargs kill",
+    "lsof -iTCP:4177 > log", "lsof -iTCP:$PORT", "./lsof -iTCP:5177", "curl -fsS http://localhost:5177/health",
+    "curl -q -o out http://localhost:5177/health", "curl -q -d data http://localhost:5177/health",
+    "curl -q http://localhost:5177/reset", "curl -q http://example.com:5177/health"])
+    assert.equal(kind(command), "shell", command);
 });

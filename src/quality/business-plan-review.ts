@@ -34,7 +34,9 @@ async function behaviorReview(files: ProjectFiles, task: Task, record: BusinessP
         if (!loaded) { loaded = readValidationRun(files, task.id, summary.run_id); cache.set(summary.run_id, loaded); }
         const run = await loaded;
         const matches = run.behavior?.cases.filter(item => item.file === scenario.test_file && item.name === scenario.test_name) ?? [];
-        const current = run.plan_version === plan?.version && run.start_snapshot === snapshot && run.end_snapshot === snapshot
+        // 运行结果即便可复用，也必须命中当前业务计划指纹和唯一命名测试。
+        const current = run.plan_version === (summary.source_plan_version ?? plan?.version)
+          && run.task_id === task.id && run.id === summary.run_id && run.check_id === check.id && run.start_snapshot === snapshot && run.end_snapshot === snapshot
           && run.state === "passed" && run.repo_identity === task.repo_identity && run.worktree_path === files.root;
         state = !current || !run.behavior?.complete || run.behavior.business_plan_fingerprint !== record.fingerprint ? "incomplete_report"
           : matches.length !== 1 ? matches.length ? "ambiguous_test" : "missing_test" : matches[0]!.state;
@@ -108,7 +110,7 @@ export async function businessPlanReview(binding: WorktreeBinding, task: Task, s
         if (verified.fingerprint === recovered.fingerprint) return { state: "checked" as const, required: true, recovery: recoveryReference(recovered) };
       } catch (error) {
         return { state: "missing" as const, required: true, recovery: { ...await describeRecovery(),
-          reason: error instanceof Error ? error.message : "请重新核对原任务证据。" } };
+          ...(error instanceof AppError ? error.data : {}), reason: error instanceof Error ? error.message : "请重新核对原任务证据。" } };
       }
     }
     return { state: "missing" as const, required: true, ...(changed.length ? { recovery: await describeRecovery() } : {}) };

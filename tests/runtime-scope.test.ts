@@ -27,5 +27,16 @@ test("MCP 注入配置目录后，运行设置和诊断都跟随该目录，不�
   assert.equal(result.outcome, "ok");
   assert.equal((await new RuntimeSettings(first).current()).mode, "observe");
   assert.equal((await new RuntimeSettings(second).current()).mode, "auto");
+  // 项目模式的修订号独立，当前工作树的设置不会写进全局配置。
+  const project = fixture.path;
+  const preview = (await call("plugin_configure", { runtime: { project, mode: "manual" } })).data as any;
+  const applied = await call("plugin_configure", { apply: true, expected_revision: preview.expected_revision,
+    runtime: { project, mode: "manual", expected_revision: preview.runtime.expected_revision } });
+  assert.equal(applied.code, "PLUGIN_RUNTIME_CONFIGURED", JSON.stringify(applied));
+  const local = (await call("plugin_status", { project })).data as any;
+  assert.equal(local.runtime.mode, "manual");
+  assert.equal(local.runtime.global_mode, "observe");
+  assert.equal(local.runtime.mode_scope, "project");
+  assert.equal((await new RuntimeSettings(first).current()).mode, "observe");
   await assert.rejects(readFile(join(second, "project-dev-agent/runtime.json")), { code: "ENOENT" });
 });

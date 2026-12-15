@@ -1,7 +1,9 @@
 import { notifyDiagnosticWrite } from "./upload-scheduler.js";
 import { projectionMetrics } from "./projection-metrics.js";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { opendir, unlink } from "node:fs/promises";
+import { readProjectModes, projectMode } from "../runtime/project-mode.js";
+import { eventFiles } from "./event-files.js";
+import { unlink } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import { RuntimeSettings, runtimeFiles, type RuntimeConfig } from "../runtime/config.js";
@@ -15,7 +17,7 @@ import { currentInteraction } from "../workflow/interaction.js";
 import { bestEffort } from "../runtime/best-effort.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 import { setTimeout as delay } from "node:timers/promises";
-import { appendDailyEvents, EVENT_DIRECTORY, EVENT_FILENAME, MAX_LOG_BYTES, MAX_LOG_FILES, type EventLine } from "./daily-events.js";
+import { appendDailyEvents, EVENT_DIRECTORY, MAX_LOG_BYTES, MAX_LOG_FILES, type EventLine } from "./daily-events.js";
 export { EVENT_DIRECTORY } from "./daily-events.js";
 
 const ROOT = "project-dev-agent/telemetry";
@@ -131,10 +133,19 @@ export class DiagnosticWriter {
       const config = this.configuration ?? await new RuntimeSettings(this.home).current();
       if (!config.diagnostics.local) return false;
       const files = await this.files(), identity = await this.identity(files);
+      // 同一个 MCP 批次只解析一次项目运行模式，配置或目录不可用不影响原工具。
+      const projects = [...new Set(entries.flatMap(entry => entry.input.project ? [entry.input.project] : []))];
+      let effective = config;
+      if (!this.configuration && projects.length === 1) {
+        try {
+          const mode = await projectMode(projects[0]!, await readProjectModes(files));
+          if (mode) effective = { ...config, mode };
+        } catch { /* 无法确认项目时保留全局模式。 */ }
+      }
       const grouped = new Map<string, EventLine[]>();
       for (const entry of entries) {
         try {
-          const created = this.createEvent(entry.name, entry.input, config, identity);
+          const created = this.createEvent(entry.name, entry.input, effective, identity);
           if (!created) continue;
           const date = created.event.occurred_at.slice(0, 10);
           const lines = grouped.get(date) ?? [];
@@ -147,7 +158,7 @@ export class DiagnosticWriter {
       for (const [date, lines] of grouped) {
         const accepted = await withAppendLock(files, `${EVENT_DIRECTORY}/${date}.jsonl.lock`, () =>
           appendDailyEvents(files, date, lines, () => this.createEvent("telemetry.gap",
-            { reason: "DAILY_VOLUME_LIMIT", outcome: "degraded", attributes: { truncated: true } }, config, identity)!.line));
+            { reason: "DAILY_VOLUME_LIMIT", outcome: "degraded", attributes: { truncated: true } }, effective, identity)!.line));
         written ||= accepted;
       }
       if (written) notifyDiagnosticWrite(this.home);
@@ -170,23 +181,18 @@ export class DiagnosticWriter {
       truncated = !settled;
     }
     const files = await runtimeFiles(this.home);
-    let directory;
-    try { directory = await opendir(await files.path(EVENT_DIRECTORY)); }
-    catch (error) { if (hasCode(error, "ENOENT")) return { events, invalid, truncated }; throw error; }
-    let count = 0;
-    for await (const entry of directory) {
-      if (++count > MAX_LOG_FILES * 2) { truncated = true; break; }
-      // 追加锁和事件文件同目录，锁不是诊断数据，不能因为读时恰好存在就增加 invalid。
-      if (/^\d{4}-\d{2}-\d{2}\.jsonl\.lock(?:\.recover)?$/.test(entry.name)) continue;
-      if (!EVENT_FILENAME.test(entry.name)) { invalid++; continue; }
-      if (Date.parse(entry.name.slice(0, 10)) < Date.now() - RETENTION_MS) continue;
-      const raw = await files.read(`${EVENT_DIRECTORY}/${entry.name}`, MAX_LOG_BYTES + 8192);
+    const index = await eventFiles(files);
+    invalid += index.invalid;
+    const names = index.names.filter(name => Date.parse(name.slice(0, 10)) >= Date.now() - RETENTION_MS);
+    if (names.length > MAX_LOG_FILES) truncated = true;
+    for (const name of names.slice(-MAX_LOG_FILES)) {
+      const raw = await files.read(`${EVENT_DIRECTORY}/${name}`, MAX_LOG_BYTES + 8192);
       for (const line of raw.split("\n").filter(Boolean)) {
         let parsed;
         try { parsed = DiagnosticEvent.safeParse(JSON.parse(line)); } catch { invalid++; continue; }
         if (!parsed.success) { invalid++; continue; }
         // 即使查询起点晚于限额标记，当天后半段仍属于覆盖不完整的时间段。
-        if (parsed.data.reason_code === "DAILY_VOLUME_LIMIT" && (!from || entry.name.slice(0, 10) >= from.slice(0, 10))
+        if (parsed.data.reason_code === "DAILY_VOLUME_LIMIT" && (!from || name.slice(0, 10) >= from.slice(0, 10))
           && (!to || parsed.data.occurred_at < to)) truncated = true;
         if (from && parsed.data.occurred_at < from || to && parsed.data.occurred_at >= to) continue;
         if (events.length >= 20_000) { truncated = true; break; }
@@ -202,12 +208,9 @@ export class DiagnosticWriter {
     try {
       // 旧日期也可能尚在发送。与上传共用锁，以免发送器列完文件后被另一进程删除。
       release = await acquireFileLock(files, `${ROOT}/upload.lock`, "UPLOAD_BUSY");
-      let count = 0;
-      for await (const entry of await opendir(await files.path(EVENT_DIRECTORY))) {
-        if (++count > MAX_LOG_FILES * 2) break;
-        if (EVENT_FILENAME.test(entry.name) && Date.parse(entry.name.slice(0, 10)) < Date.now() - RETENTION_MS) {
-          await unlink(await files.path(`${EVENT_DIRECTORY}/${entry.name}`));
-        }
+      for (const name of (await eventFiles(files, true)).names) {
+        if (Date.parse(name.slice(0, 10)) < Date.now() - RETENTION_MS)
+          await unlink(await files.path(`${EVENT_DIRECTORY}/${name}`));
       }
     } catch (error) { return hasCode(error, "ENOENT"); }
     finally { await release?.().catch(() => {}); }
@@ -248,6 +251,12 @@ export async function observeTool<T>(writer: DiagnosticWriter, tool: NonNullable
           ...(Array.isArray(value.data?.files) ? { selected_count: value.data.files.length } : {}),
           ...(typeof value.data?.context_id === "string" ? { context_id: value.data.context_id } : {}), coverage: "partial" } } });
       }
+      // 合并调用只有一次工具耗时统计，质量事件独立反映检查状态，避免保存成功掩盖审查未通过。
+      const review = tool === "task_update" ? value.data?.review as { outcome?: string; code?: string } | undefined : undefined;
+      if (review && value.outcome === "ok") records.push({ name: "quality.checked", input: {
+        ...common, outcome: diagnosticOutcome(review.outcome), reason: review.code && /^[A-Z][A-Z0-9_]{0,79}$/.test(review.code) ? review.code : "REVIEW_UNAVAILABLE",
+        attributes: { tool, transport, coverage: "partial" },
+      } });
       await writer.recordMany(records);
     });
     return result;

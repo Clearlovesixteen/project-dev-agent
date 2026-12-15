@@ -31,9 +31,9 @@ async function setup(t: test.TestContext) {
   let sequence = 0;
   const session = { session_id: "native-owner", turn_id: "native-turn" };
   const hook = (input: object) => handleHook({ cwd: fixture.path, ...session, ...input }, "/installed/project-dev-agent", home);
-  const call = async (name: string, args: Record<string, unknown> = {}) => {
+  const call = async (name: string, args: Record<string, unknown> = {}, actor: { agent_id?: string; session_id?: string } = {}) => {
     const original = { project: fixture.path, ...args };
-    const prepared = await hook({ hook_event_name: "PreToolUse", tool_name: `mcp__project_dev__${name}`, tool_input: original, tool_use_id: `mcp-${sequence++}` });
+    const prepared = await hook({ ...actor, hook_event_name: "PreToolUse", tool_name: `mcp__project_dev__${name}`, tool_input: original, tool_use_id: `mcp-${sequence++}` });
     const native = prepared.hookSpecificOutput as { updatedInput?: Record<string, unknown>; permissionDecision?: string } | undefined;
     assert.notEqual(native?.permissionDecision, "deny", JSON.stringify(prepared));
     const result = await client.callTool({ name, arguments: native?.updatedInput ?? original });
@@ -274,4 +274,95 @@ test("查询历史任务不覆盖本会话当前任务，也不记为本轮开�
   const status = await store.status(s.fixture.path, s.session);
   assert.equal(status.task_id, current.id);
   assert.equal(status.state, "task_bound");
+});
+
+test("主会话的子执行者先独立查依据并续接，只能改计划内文件，不能接管任务", async t => {
+  const s = await setup(t); await prepareAuthWrite(s);
+  const store = new TaskStore(s.fixture.path), task = (await store.active())!;
+  const actor = { agent_id: "child-one" };
+  const patch = (path: string) => s.hook({ ...actor, hook_event_name: "PreToolUse", tool_name: "apply_patch",
+    tool_input: { patch: patchFor(path) } });
+  assert.equal(denied(await patch("src/auth.js")), true);
+  await s.call("project_context", { paths: ["src/auth.js"] }, actor);
+  assert.equal(denied(await patch("src/auth.js")), true);
+  const resume = await s.call("task_check", { mode: "resume" }, actor);
+  assert.equal(resume.code, "TASK_CONTINUATION_READY");
+  assert.equal((resume.data as any).collaboration.task_control, "owner_only");
+  assert.equal(denied(await patch("src/auth.js")), false);
+  assert.equal(denied(await patch("unplanned.js")), true);
+  assert.equal(denied(await s.hook({ ...actor, hook_event_name: "PreToolUse", tool_name: "Bash",
+    tool_input: { command: "git add ." } })), true);
+  assert.equal((await s.call("task_update", { task_id: task.id, expected_revision: task.revision, phase: "suspended",
+    suspend_reason: "尝试挂起主任务" }, actor)).code, "TASK_SESSION_MISMATCH");
+  assert.equal((await s.call("task_check", {}, { ...actor, session_id: "foreign" })).code, "TASK_SESSION_MISMATCH");
+  assert.equal((await s.call("task_check", {}, actor)).outcome, "incomplete");
+  assert.deepEqual((await store.active())!.owner, task.owner);
+  assert.equal((await store.active())!.revision, task.revision);
+});
+
+test("项目级 observe 仍补齐显式 MCP 身份，同仓工作树继承，其他项目保留 auto", async t => {
+  const s = await setup(t); await prepareAuthWrite(s);
+  const other = await createGitFixture(); t.after(other.cleanup);
+  const project = s.fixture.path, second = join(s.fixture.root, "linked-mode");
+  execFileSync("git", ["worktree", "add", "-b", "scoped-mode", second], { cwd: project, stdio: "ignore" });
+  const global = await s.settings.current();
+  const preview = await s.settings.configure({ project, mode: "observe" });
+  assert.ok("expected_revision" in preview);
+  assert.equal((await s.settings.status(project)).mode, "auto");
+  const apply = { project, mode: "observe", apply: true, expected_revision: preview.expected_revision };
+  await s.settings.configure(apply);
+  await assert.rejects(s.settings.configure(apply), { code: "RUNTIME_CHANGED" });
+  assert.deepEqual(await s.settings.current(), global);
+  assert.equal((await s.settings.status(other.path)).mode, "auto");
+  assert.equal((await s.settings.status(second)).mode, "observe");
+  assert.deepEqual(await s.hook({ hook_event_name: "SessionStart", cwd: second }), {});
+  assert.equal((await s.call("task_check", { mode: "resume" })).code, "TASK_CONTINUATION_READY");
+  assert.equal((await new DiagnosticWriter(s.home).read()).events.find(event => event.reason_code === "TASK_CONTINUATION_READY")?.mode, "observe");
+  assert.equal(denied(await s.hook({ hook_event_name: "PreToolUse", tool_name: "mcp__project_dev__task_check",
+    tool_input: { project, interaction: { session_id: "foreign" } } })), true);
+  const build = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "npm run build" } };
+  assert.equal(denied(await s.hook(build)), false);
+  assert.equal(denied(await s.hook({ ...build, cwd: other.path })), true);
+  assert.equal(denied(await s.hook({ ...build, tool_input: { command: "npm run build", workdir: other.path } })), true);
+  assert.equal(denied(await s.hook({ ...build, tool_name: "apply_patch", tool_input: { patch: patchFor(join(other.path, "src/auth.js")) } })), true);
+  await assert.rejects(s.settings.configure({ project, mode: "manual", diagnostics: { upload: true } }), { code: "CONFIGURATION_SEPARATE_REQUIRED" });
+  await s.settings.configure({ project, mode: "inherit", expected_revision: (await s.settings.status(project)).revision, apply: true });
+  assert.equal((await s.settings.status(second)).mode, "auto");
+  assert.equal(denied(await s.hook(build)), true);
+  // 反向场景，默认关闭自动参与，只有另一个项目开启，不能靠切换工作目录跨项目绕过。
+  await s.settings.configure({ mode: "manual", apply: true, expected_revision: global.revision });
+  await s.settings.configure({ mode: "auto", project: other.path, apply: true, expected_revision: (await s.settings.status(other.path)).revision });
+  assert.equal(denied(await s.hook(build)), false);
+  assert.equal(denied(await s.hook({ ...build, cwd: other.path })), true);
+  assert.equal(denied(await s.hook({ ...build, tool_name: "apply_patch", tool_input: { patch: patchFor(join(other.path, "src/auth.js")) } })), true);
+});
+
+test("更新后一次取得真实紧凑审查，保留阻塞项与待修状态，失败更新不触发核验", async t => {
+  const s = await setup(t); await prepareAuthWrite(s);
+  const task = (await new TaskStore(s.fixture.path).active())!;
+  const patch = { tool_name: "apply_patch", tool_use_id: "inline-edit", tool_input: { patch: patchFor("src/auth.js") } };
+  assert.equal(denied(await s.hook({ ...patch, hook_event_name: "PreToolUse" })), false);
+  await s.hook({ ...patch, hook_event_name: "PostToolUse", tool_response: { success: true } });
+  const request = { task_id: task.id, expected_revision: task.revision, response_view: "compact", review_after_update: true,
+    change_items: task.change_items.map(item => ({ ...item, rationale: "按需求核对认证入口注释" })) };
+  const result = await s.call("task_update", request);
+  assert.equal(result.code, "TASK_UPDATED", JSON.stringify(result));
+  const receipt = result.data as any, review = receipt.review;
+  assert.equal(receipt.revision, task.revision + 1);
+  assert.equal(review.outcome, "incomplete"); assert.equal(review.data.revision, receipt.revision);
+  assert.equal(review.data.recorded_task, undefined); assert.ok(review.data.blockers.length);
+  assert.equal((await new ParticipationStore(s.home).status(s.fixture.path, s.session)).state, "incomplete");
+  const events = (await new DiagnosticWriter(s.home).read()).events.filter(event => event.event_name === "quality.checked");
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.outcome, "incomplete");
+  const compact = (await s.call("task_check", { response_view: "compact" })).data as any;
+  const full = (await s.call("task_check")).data as any;
+  assert.equal(full.recorded_task.id, task.id); assert.equal(full.recorded_task.review, undefined);
+  assert.equal(compact.review_snapshot, review.data.review_snapshot);
+  assert.equal(full.review_snapshot, compact.review_snapshot);
+  assert.deepEqual(compact.recovery_actions, full.recovery_actions);
+  assert.deepEqual(compact.blockers.map((i: any) => i.code), full.blockers.map((i: any) => i.code));
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length);
+  const retry = await s.call("task_update", request);
+  assert.equal(retry.outcome, "error"); assert.equal((retry.data as any)?.review, undefined);
 });

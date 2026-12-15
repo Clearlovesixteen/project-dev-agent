@@ -15,6 +15,12 @@ export function interactionOwner(value: InteractionContext) {
   return { session_id: value.session_id, actor_id: value.actor_id ?? "main" };
 }
 
+/** 只允许同一宿主会话的子执行者协助主任务。兄弟任务、跨聊天及缺少身份均不能借用。 */
+export function isTaskCollaborator(task: { owner?: { session_id: string; actor_id: string } | undefined }, actor = currentInteraction()) {
+  return !!actor?.actor_id && actor.actor_id !== "main" && task.owner?.actor_id === "main"
+    && task.owner.session_id === actor.session_id;
+}
+
 /** 身份只保护新任务不被其他聊天误接管；旧任务继续沿用原来的显式操作方式。 */
 export function assertTaskOwner(task: { owner?: { session_id: string; actor_id: string } | undefined }) {
   if (!task.owner) return;

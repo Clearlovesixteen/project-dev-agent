@@ -1,3 +1,4 @@
+import { AppError } from "../domain/error.js";
 import type { WorktreeBinding } from "../git/index.js";
 import type { Task } from "../domain/task.js";
 import { ProjectFiles } from "../storage/project-files.js";
@@ -8,7 +9,7 @@ import { mapConfigHash, excluded } from "../understanding/scan.js";
 import { ModelEvidence } from "../understanding/model-evidence.js";
 import { materializeModel, relatedModelIds } from "../understanding/model-view.js";
 import { auditModels } from "../understanding/model-audit.js";
-import { businessScenarios } from "./scenarios.js";
+import { businessScenarios, unverifiedBusinessChecks } from "./scenarios.js";
 import { impactCandidates } from "./impact.js";
 import { evaluateTasks } from "./evaluation.js";
 import { readProjectKnowledge } from "../project-knowledge/service.js";
@@ -29,8 +30,11 @@ export async function qualityReview(binding: WorktreeBinding, task: Task, change
       || task.acceptance_criteria.some(item => item.business_check?.model_id === model.id));
     const ids = new Set(direct.map(model => model.id)), related = relatedModelIds(visible, ids);
     const selected = [...direct, ...visible.filter(model => !ids.has(model.id) && related.has(model.id))];
-    const evidence = new ModelEvidence(files, config, new Map(entries.map(entry => [entry.path, entry])), binding.repo_identity, undefined);
-    const views = await Promise.all(selected.slice(0, 5).map(model => materializeModel(model, evidence, visible)));
+    const evidence = new ModelEvidence(files, config, new Map(entries.map(entry => [entry.path, entry])), binding.repo_identity, new Map([[task.id, task]]));
+    // 已绑定模型必须全部可见，其余模型只取前五个，避免无界扩展关联查询。
+    const adopted = new Set(task.acceptance_criteria.flatMap(item => item.business_check ? [item.business_check.model_id] : []));
+    const focused = [...selected.filter(model => adopted.has(model.id)), ...selected.filter(model => !adopted.has(model.id)).slice(0, 5)];
+    const views = await Promise.all(focused.map(model => materializeModel(model, evidence, visible)));
     const indexed = new Map(entries.map(entry => [entry.path, entry]));
     const sourceStates = await Promise.all(paths.slice(0, 30).map(async path => {
       if (indexed.has(path)) return evidence.pathState(path, indexed.get(path)!.sha256);
@@ -43,7 +47,7 @@ export async function qualityReview(binding: WorktreeBinding, task: Task, change
       .map(script => ({ manifest: entry.path, script }))).slice(0, 10);
     return { state: "advisory", index_state: indexStale ? "needs_rescan" : "current", freshness_truncated: paths.length > 30, impact, business_checks: scenarios, model_audit: auditModels(visible, new Set(selected.map(model => model.id))),
       ...(knowledge.unresolved?.length ? { model_review_pending: knowledge.unresolved } : {}),
-      available_validation_scripts: scripts, models_truncated: selected.length > 5,
+      available_validation_scripts: scripts, models_truncated: selected.length > views.length,
       next_step: "核对未进入清单的关联线索；将适用业务场景的 business_check 写入现有验收项并实际验证，不适用项说明依据。先解决规则分歧，不能只因工具给出建议就新增无关改动。" };
   } catch (error) { return { state: "unavailable", message: error instanceof Error ? error.message : String(error) }; }
 }
@@ -60,27 +64,25 @@ export async function projectEvaluation(binding: WorktreeBinding) {
 export async function assertBusinessAcceptance(binding: WorktreeBinding, task: Task, snapshot: string, allAdoptedScenarios = false) {
   if (!task.acceptance_criteria.some(item => item.business_check)) return;
   const files = new ProjectFiles(binding.root), map = await readMap(files);
-  if (!map) throw new Error("绑定业务验收的任务缺少结构索引，请先扫描并复核。");
+  if (!map) throw new AppError("BUSINESS_CHECK_STALE", "绑定业务验收的任务缺少结构索引，请先扫描并复核。");
   const { config } = await loadConfig(files);
   const knowledge = await readProjectKnowledge(binding);
-  if (knowledge.state === "unavailable") throw new Error("项目共享业务模型暂无法核验，恢复读取后再确认业务验收。");
+  if (knowledge.state === "unavailable") throw new AppError("BUSINESS_CHECK_STALE", "项目共享业务模型暂无法核验，恢复读取后再确认业务验收。");
   const visible = (await readWorktreeModels(files, knowledge)).models.filter(model => modelVisible(model, config));
   const evidence = new ModelEvidence(files, config, new Map((await mapFiles(files, map)).map(entry => [entry.path, entry])), binding.repo_identity, new Map([[task.id, task]]));
   const ids = new Set(task.acceptance_criteria.flatMap(item => item.business_check ? [item.business_check.model_id] : []));
+  const adoptedViews = [];
   for (const id of ids) {
     const model = visible.find(item => item.id === id);
-    if (!model) throw new Error(`业务验收引用的模型不可访问：${id}`);
-    const view = await materializeModel(model, evidence, visible);
-    const scenarios = businessScenarios([view], task, snapshot, 400), candidates = scenarios.scenarios;
-    if (allAdoptedScenarios) {
-      const rules = new Set(task.acceptance_criteria.filter(item => item.business_check?.model_id === id).map(item => item.business_check!.rule_id));
-      if (scenarios.truncated || candidates.some(item => rules.has(item.rule_id) && item.coverage !== "checked"))
-        throw new Error("事后复核需要完整核验所采用规则的所有业务场景。");
-    }
-    for (const item of task.acceptance_criteria.filter(item => item.business_check?.model_id === id)) {
-      const scenario = candidates.find(candidate => candidate.scenario_id === item.business_check!.scenario_id && candidate.rule_id === item.business_check!.rule_id);
-      if (!scenario || scenario.coverage !== "checked" || item.business_check!.rule_fingerprint !== scenario.business_check.rule_fingerprint
-        || item.status !== "checked" || item.review_snapshot !== snapshot) throw new Error(`业务验收需要重新核对当前规则与依据：${item.id}`);
-    }
+    if (!model) throw new AppError("BUSINESS_CHECK_STALE", `业务验收引用的模型不可访问：${id}`);
+    adoptedViews.push(await materializeModel(model, evidence, visible));
   }
+  // 与查询共用场景集合，未采用规则的提示即使被截断也不会阻断事后复核。
+  const checks = businessScenarios(adoptedViews, task, snapshot, 0);
+  const missing = checks.scenarios.filter(item => item.coverage !== "checked");
+  const invalid = unverifiedBusinessChecks(task, snapshot, checks);
+  if (allAdoptedScenarios && (missing.length || invalid.length))
+    throw new AppError("BUSINESS_RECOVERY_EVIDENCE_REQUIRED", "事后复核需要完整核验所采用规则的所有业务场景。按 missing_scenarios 补充或重新核验验收项，并替换失效的绑定。",
+      { missing_scenarios: missing, obsolete_acceptance_ids: checks.obsolete_acceptance_ids, unverified_acceptance_ids: invalid });
+  if (invalid.length) throw new AppError("BUSINESS_CHECK_STALE", `业务验收需要重新核对当前规则与依据：${invalid.join("、")}`);
 }

@@ -40,6 +40,7 @@ import { Interaction } from "./workflow/interaction.js";
 import { instrumentMcp } from "./observability/mcp.js";
 import { currentInteraction } from "./workflow/interaction.js";
 import { ParticipationStore } from "./workflow/participation.js";
+import { withUpdateReview } from "./tools/task-review.js";
 import { RuntimeConfigureInput, RuntimeSettings } from "./runtime/config.js";
 import { initializePluginRuntime } from "./runtime/startup.js";
 import { enhancedModelWrites } from "./runtime/business-model-release.js";
@@ -133,7 +134,7 @@ export function createServer(
           : workspace
           ? `工作目录模式：每次调用都需传入 project，值为 ${workspace} 内当前 Git 仓库的绝对根目录。不要把父工作目录当成 Git 仓库。`
           : "") +
-        "新需求先用 project_context(view:'compact') 获取相关实施依据，阅读项目规范、同类实现、组件与封装，再登记验收和修改范围。同一任务续作先 task_check(mode:'resume')。索引缺失或受影响来源过期时扫描。已读依据、决策和更新尽量一次提交，使用 response_view:'compact'。语义或范围变化时补充受影响的证据。收尾时执行真实验证和完整 task_check，再更新受影响的业务模型；MCP 不执行项目脚本。记录默认简体中文，保留原话和代码。",
+        "新需求先用 project_context(view:'compact') 获取相关实施依据，阅读项目规范、同类实现、组件与封装，再登记验收和修改范围。同一任务续作先 task_check(mode:'resume')。索引缺失或受影响来源过期时扫描。已读依据、决策和更新尽量一次提交，使用 response_view:'compact'。语义或范围变化时补充受影响的证据。收尾时执行真实验证和 task_check(response_view:'compact')。若紧随更新，传 review_after_update:true 并检查 review，避免重复审查。再更新受影响的业务模型；MCP 不执行项目脚本。记录默认简体中文，保留原话和代码。",
     },
   );
   // Codex 打开会话时会探测两种资源目录。项目资料由带仓库范围校验的工具提供。
@@ -170,7 +171,7 @@ export function createServer(
       {
         description:
           "读取当前插件版本、逐项目接入或显式工作范围配置，不扫描项目或修改设置。",
-        inputSchema: z.object({ expected_version: ExpectedVersion.optional().describe("已核实的安装版本，可选；用于核对当前会话运行版本") }).strict(),
+        inputSchema: z.object({ project: projectField.optional(), expected_version: ExpectedVersion.optional().describe("已核实的安装版本，可选；用于核对当前会话运行版本") }).strict(),
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -178,7 +179,7 @@ export function createServer(
           openWorldHint: false,
         },
       },
-      async ({ expected_version }) => configure(async () => {
+      async ({ project, expected_version }) => configure(async () => {
         const result = await plugin.status();
         const version_receipt = await runtimeReceipt(await packageRoot, expected_version);
         const status = { ...result, data: { ...result.data as object, version_receipt },
@@ -186,7 +187,7 @@ export function createServer(
         const capabilities = { business_model_writes: enhancedModelWrites, business_model_schema: 3,
           automatic_participation: true, native_write_checks: { requires_trusted_hooks: true, coverage: "supported_tool_paths",
             events: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"] } };
-        try { return { ...status, data: { ...status.data, capabilities, runtime: await runtimeSettings.status() } }; }
+        try { return { ...status, data: { ...status.data, capabilities, runtime: await runtimeSettings.status(project) } }; }
         catch { return { ...status, data: { ...status.data, capabilities, runtime: { state: "unavailable", fallback_mode: "manual" } },
           diagnostics: [...status.diagnostics, { code: "RUNTIME_CONFIG_UNAVAILABLE", message: "运行设置不可用，已保留原文件；手动项目工具继续可用，请单独核对运行设置。" }] }; }
       }),
@@ -196,7 +197,7 @@ export function createServer(
       "plugin_configure",
       {
         description:
-          "预览用户选定的工作范围。显式限制传 workspace，恢复逐项目接入传 scope_mode:projects，应用需传 expected_revision。auto 或诊断单独用 runtime 保存。",
+          "预览用户选定的工作范围。显式限制传 workspace，恢复逐项目接入传 scope_mode:projects，应用需传 expected_revision。仅调整项目运行模式用 runtime.project + mode，inherit 恢复继承，省略 project 则影响全局。诊断独立设置。",
         inputSchema: PluginConfigureInput.extend({ runtime: RuntimeConfigureInput.optional() }),
         annotations: {
           readOnlyHint: false,
@@ -207,9 +208,11 @@ export function createServer(
       },
       async ({ runtime, ...input }) => configure(async () => {
         if (!runtime) return plugin.configure(input);
+        if (runtime.project && input.workspace) throw new AppError("CONFIGURATION_SEPARATE_REQUIRED", "项目模式仅传 runtime.project，无需 workspace");
         if (input.scope_mode) throw new AppError("CONFIGURATION_SEPARATE_REQUIRED", "工作范围和运行设置需单独保存");
         // 运行设置不需要虚构 workspace；auto 项目清单与诊断开关独立维护，仍校验调用方看到的修订号。
         const currentScope = (await plugin.status()).data as Record<string, unknown>;
+        if (runtime.project && currentScope.scope_mode === "workspace") await plugin.bind(runtime.project);
         if (input.workspace === undefined || currentScope.scope_mode === "projects") {
           // 兼容旧调用仍携带当前项目作为 workspace；只核验已登记的精确身份，不隐式登记或切换范围模式。
           if (input.workspace !== undefined) {
@@ -258,7 +261,7 @@ export function createServer(
       const interaction = currentInteraction();
       const root = (result.data as { project?: string })?.project;
       let readiness: object;
-      try { readiness = { runtime: await runtimeSettings.status(),
+      try { readiness = { runtime: await runtimeSettings.status(root, false),
         participation: root && interaction ? await new ParticipationStore(plugin?.home).status(root, interaction)
           : { state: "unobserved", guard_observed: false, reason: "HOST_INTERACTION_REQUIRED" } }; }
       catch { readiness = { readiness: "unavailable", next_step: "项目准备结果已保留；运行设置或参与状态不可读取，请核对插件状态，不能据此宣称自动参与已生效。" }; }
@@ -290,8 +293,10 @@ export function createServer(
     "task_update",
     {
       description:
-        "使用最新修订号更新任务，集合完整替换且保留旧 ID。business_deltas 追加规则草案，business_plan 在编码前保存需求原文、规则、关联位置和命名测试。已有实现且缺少首次计划时，在原任务单独提交 business_plan_recovery 与当前 review_snapshot。validation_plan 保存真实检查计划。修订实施依据或开工计划前，相关验收先重开为 pending。需求组和工作树归属在 task_open 时确定。同组任务关闭只更新子任务状态。复核旧完成项另传 reviewed_ids。停止用 aborted 和原因。",
-      inputSchema: TaskUpdateInputSchema.extend(taskScope),
+        "如更新后需立即审查，传 review_after_update:true 一次取得独立的 review。使用最新修订号更新任务，集合完整替换且保留旧 ID。business_deltas 追加规则草案，business_plan 在编码前保存需求原文、规则、关联位置和命名测试。已有实现且缺少首次计划时，在原任务单独提交 business_plan_recovery 与当前 review_snapshot。validation_plan 保存真实检查计划。修订实施依据或开工计划前，相关验收先重开为 pending。需求组和工作树归属在 task_open 时确定。同组任务关闭只更新子任务状态。复核旧完成项另传 reviewed_ids。停止用 aborted 和原因。",
+      inputSchema: TaskUpdateInputSchema.extend({ ...taskScope,
+        review_after_update: z.boolean().optional().describe("活跃任务保存成功后附紧凑的完整检查结果。更新与检查结果分开判断，不要重复提交写入"),
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -299,10 +304,12 @@ export function createServer(
         openWorldHint: false,
       },
     },
-    async ({ project, expected_version, response_view: _view, guidance_contract_id: _contract, implementation_basis, ...input }) =>
+    async ({ project, expected_version, response_view: _view, guidance_contract_id: _contract, implementation_basis, review_after_update, ...input }) =>
       run(project, async (binding) => {
         if (plugin) await checkRuntime(expected_version);
-        return new TaskService(binding).update(implementation_basis ? { ...input, implementation_basis: await completeBasis(binding, implementation_basis) } : input, _view === "compact");
+        const service = new TaskService(binding);
+        const saved = await service.update(implementation_basis ? { ...input, implementation_basis: await completeBasis(binding, implementation_basis) } : input, _view === "compact");
+        return review_after_update ? withUpdateReview(saved, task_id => service.check({ task_id })) : saved;
       }),
   );
   server.registerTool(
@@ -310,7 +317,9 @@ export function createServer(
     {
       description:
         "继续开发用 mode:'resume' 恢复任务归属与修订号。收尾时省略 mode 执行完整检查，返回 Git 差异、关联范围、实现依据、业务规则和真实验证记录。保留 review_snapshot 后实际核验，再用 task_update 保存。",
-      inputSchema: TaskCheckInputSchema.safeExtend(scope),
+      inputSchema: TaskCheckInputSchema.safeExtend({ ...scope,
+        response_view: z.enum(["compact", "full"]).optional().describe("compact 执行同等检查，返回阻塞项、缺失场景和验证记录。默认 full 包含历史任务"),
+      }),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -318,7 +327,7 @@ export function createServer(
         openWorldHint: false,
       },
     },
-    async ({ project, ...input }) =>
+    async ({ project, response_view: _view, ...input }) =>
       run(project, (binding) => new TaskService(binding).check(input)),
   );
   // 确认知识、历史习惯和模块理解均可供检索，但各自的生效状态由返回数据区分。
@@ -447,7 +456,7 @@ export function createServer(
     "project_context",
     {
       description:
-        "开发先传 view:'compact' 读相关业务规则、已有实现和规范，再直接核对命中源码。同一需求可复用有效依据。按需以 code_locations 查询声明和引用，以 model_id、model_revision、rule_ids 读规则详情。needs_rescan 刷新索引，needs_review 局部核对。",
+        "paths 最多 30 条，按关联范围分批。开发先传 view:'compact' 读相关业务规则、已有实现和规范，再直接核对命中源码。同一需求可复用有效依据。按需以 code_locations 查询声明和引用，以 model_id、model_revision、rule_ids 读规则详情。needs_rescan 刷新索引，needs_review 局部核对。",
       inputSchema: ContextInput.safeExtend(scope),
       annotations: {
         readOnlyHint: true,
@@ -483,7 +492,7 @@ export function createServer(
     "project_model_apply",
     {
       description:
-        "Agent 内部业务变更发布入口：完成草案关联场景验收与真实检查后，提交当前源码支持的 observed_rule 和 sources，或显式删除依据。核验任务修订号并幂等回写模型；不会把未实现的 intended 自动变为当前行为。失败保留可恢复日志，关闭前核对回执。",
+        "每次按规则提交 1 到 10 个必要来源。完成草案关联场景验收与真实检查后，提交当前源码支持的 observed_rule 和 sources，或显式删除依据。核验任务修订号并幂等回写模型；不会把未实现的 intended 自动变为当前行为。失败保留可恢复日志，关闭前核对回执。",
       inputSchema: BusinessDeltaApplyInputSchema.extend({
         task_id: IdSchema,
         expected_revision: z.number().int().nonnegative(),

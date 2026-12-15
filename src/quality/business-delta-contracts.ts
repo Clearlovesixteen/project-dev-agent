@@ -35,7 +35,7 @@ export const BusinessDeltaRecordSchema = z.object({
 }).strict();
 export const BusinessDeltaApplyInputSchema = z.object({
   delta_id: IdSchema, observed_rule: BusinessRuleV3.optional(),
-  sources: z.array(ModelSource).min(1).max(10),
+  sources: z.array(ModelSource).min(1).max(10).describe("每条规则 1 到 10 项必要来源，须覆盖本次引用的 source_ids"),
 }).strict();
 /** 回执由服务发布，不接受 task_update 自报。快照只覆盖当前工作树，不证明业务语义。 */
 export const BusinessDeltaReceiptSchema = z.object({

@@ -12,6 +12,7 @@ import { TaskStore } from "../src/storage/task-store.js";
 import { UnderstandingService } from "../src/understanding/service.js";
 import { mapFiles, models, readMap } from "../src/understanding/store.js";
 import { evaluateTasks } from "../src/quality/evaluation.js";
+import { assertBusinessAcceptance, qualityReview } from "../src/quality/review.js";
 import { auditModels } from "../src/understanding/model-audit.js";
 
 async function setup(t: { after: (action: () => Promise<void>) => void }) {
@@ -250,4 +251,49 @@ test("同次关闭时修改任务来源的纠正，必须按即将保存的内�
   const current = (await tasks.check({})).data as any;
   assert.equal(current.phase, "active"); assert.equal(current.recorded_task.corrections[0].description, correction.description);
   assert.equal((await service.context({ model_id: input.id })).outcome, "ok");
+});
+
+test("采用 12 个场景时最后的边界与例外仍可发现，复核返回具体缺口，补齐后通过", async t => {
+  const { binding, model, save, task } = await setup(t);
+  const input = await model(), original = input.rules[0]!;
+  await save({ ...input, rules: Array.from({ length: 4 }, (_, i) => ({ ...original, id: i ? "editable-" + i : "editable",
+    conditions: ["冻结状态" + i], exceptions: ["例外" + i] })) });
+  const snapshot = "a".repeat(64);
+  const query = async (record: Task) => {
+    const review = await qualityReview(binding, record, ["src/orders.ts"], snapshot);
+    assert.ok("business_checks" in review);
+    return review.business_checks;
+  };
+  const initial = await query(task);
+  assert.equal(initial.total, 12);
+  assert.equal(initial.truncated, true);
+  const link = (scenario: typeof initial.scenarios[number]) => ({ id: scenario.scenario_id, description: scenario.description,
+    status: "checked" as const, reviewed_by: "fixture", review_snapshot: snapshot, business_check: scenario.business_check,
+    evidence: [{ kind: "manual" as const, reference: "fixture", summary: "核验适用规则" }] });
+  const partial = { ...task, acceptance_criteria: initial.scenarios.map(link) };
+  const current = await query(partial);
+  assert.equal(current.scenarios.length, 12);
+  assert.equal(current.truncated, false);
+  assert.equal(current.pending_adopted_ids.length, 2);
+  await assertBusinessAcceptance(binding, partial, snapshot);
+  await assert.rejects(assertBusinessAcceptance(binding, partial, snapshot, true), error => {
+    const failure = error as { code: string; data: { missing_scenarios: typeof current.scenarios } };
+    assert.equal(failure.code, "BUSINESS_RECOVERY_EVIDENCE_REQUIRED");
+    assert.deepEqual(failure.data.missing_scenarios.map(item => item.scenario_id), current.pending_adopted_ids);
+    return true;
+  });
+  await assertBusinessAcceptance(binding, { ...task, acceptance_criteria: current.scenarios.map(link) }, snapshot, true);
+});
+
+test("已采用模型排在第五个关联模型之后仍然可见，相同规则 ID 不串用", async t => {
+  const { binding, model, save, task, service } = await setup(t);
+  for (let i = 1; i <= 6; i++) await save(await model("orders-" + i));
+  const detail = (await service.context({ model_id: "orders-6", rule_ids: ["editable"] })).data as any;
+  const ref = detail.business_checks.scenarios[0].business_check;
+  const review = await qualityReview(binding, { ...task, acceptance_criteria: [{ ...task.acceptance_criteria[0]!, business_check: ref }] },
+    ["src/orders.ts"], "a".repeat(64));
+  assert.ok("business_checks" in review);
+  const adopted = review.business_checks.scenarios.filter(item => item.adopted_rule);
+  assert.equal(adopted.length, 3);
+  assert.ok(adopted.every(item => item.business_check.model_id === "orders-6"));
 });

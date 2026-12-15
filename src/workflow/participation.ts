@@ -4,7 +4,7 @@ import { RuntimeSettings, runtimeFiles } from "../runtime/config.js";
 import { DiagnosticWriter } from "../observability/writer.js";
 import { acquireFileLock } from "../storage/file-lock.js";
 import { hasCode } from "../storage/project-files.js";
-import { interactionOwner, type InteractionContext } from "./interaction.js";
+import { interactionOwner, isTaskCollaborator, type InteractionContext } from "./interaction.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { bindWorktree } from "../git/index.js";
 import { implementationContextReady, isImplementationQuery } from "../context/implementation-status.js";
@@ -95,7 +95,9 @@ export class ParticipationStore {
     if ((tool === "task_check" || tool === "task_open") && data.phase !== "active") return;
     const savedTask = (tool === "task_check" ? data.recorded_task : data) as { owner?: { session_id: string; actor_id: string } } | undefined;
     const owner = interactionOwner(interaction);
-    if (savedTask?.owner && (savedTask.owner.session_id !== owner.session_id || savedTask.owner.actor_id !== owner.actor_id)) return;
+    // 协作确认只计入子执行者自己的回执；显式查看其他会话的历史仍不建立绑定。
+    const contributor = tool === "task_check" && !!data.collaboration && savedTask && isTaskCollaborator(savedTask, interaction);
+    if (!contributor && savedTask?.owner && (savedTask.owner.session_id !== owner.session_id || savedTask.owner.actor_id !== owner.actor_id)) return;
     await this.change(project, interaction, branch, state => {
       if (tool === "project_context" && typeof data.context_id === "string") {
         state.context_id = data.context_id; state.context_at = Date.now();
@@ -112,8 +114,13 @@ export class ParticipationStore {
         }
         state.task_id = taskId;
         if (typeof data.phase === "string") state.phase = data.phase;
-        if ((tool === "task_check" && typeof data.review_snapshot === "string") || data.phase === "closed") {
-          state.checked_calls = state.write_calls; state.check_outcome = value.outcome === "incomplete" ? "incomplete" : "ok";
+        // 随更新返回的审查只在同一任务、同一修订、有真实快照时核销待检查写入。
+        const inline = tool === "task_update" ? data.review as typeof value | undefined : undefined;
+        const valid = inline?.data && inline.data.task_id === taskId && inline.data.revision === data.revision
+          && typeof inline.data.review_snapshot === "string" && (inline.outcome === "ok" || inline.outcome === "incomplete");
+        if ((tool === "task_check" && typeof data.review_snapshot === "string") || data.phase === "closed" || valid) {
+          state.checked_calls = state.write_calls;
+          state.check_outcome = (valid ? inline.outcome : value.outcome) === "incomplete" ? "incomplete" : "ok";
         }
       }
     });

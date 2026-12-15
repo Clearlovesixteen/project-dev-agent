@@ -74,6 +74,25 @@ test("任务 MCP 汇总旧格式错误，精简引用绑定真实原文，纠正
   assert.equal(opened.validation_plans?.[0]?.plan.checks[0]?.timeout_ms, 180_000);
   assert.deepEqual(opened.implementation_bases![0]!.basis.references[0], { ...ref, line: index + 1, sha256: digest(text) });
   const update = { task_id: opened.id, expected_revision: opened.revision };
+  // 在实际 SDK 边界断言限额提示；未知键、来源正文不能出现在错误回执。
+  const overPaths = await call("project_context", { paths: Array.from({ length: 31 }, (_, i) => "src/" + i + ".ts") });
+  assert.equal(overPaths.code, "PROJECT_INPUT_INVALID");
+  assert.match(overPaths.diagnostics[0]!.message, /paths.*30.*31.*分批/);
+  const sources = Array.from({ length: 11 }, (_, i) => ({ id: "s" + i, kind: "code", path, line: 1,
+    quote: "sensitive-source", sha256: "b".repeat(64) }));
+  const overSources = await call("project_model_apply", { ...update, delta_id: "draft", sources });
+  assert.match(overSources.diagnostics[0]!.message, /sources.*10.*11.*source_ids/);
+  assert.doesNotMatch(JSON.stringify(overSources), /sensitive-source/);
+  const wrongDelta = await call("task_update", { ...update, response_view: "compact", business_deltas: [{
+    id: "delta", model_id: "model", rule_id: "rule", base_revision: 1, operation: "remove", reason: "删除过期规则",
+    expected_rule_fingerprint: "c".repeat(64), acceptance_ids: ["access"], sources: [sources[0]], privateUnknownKey: "privateValue" }] });
+  const detail = (wrongDelta.data as any).guidance_v1.field_issues.find((issue: any) => issue.reason === "unrecognized_keys");
+  assert.equal(detail.field, "business_deltas[0]");
+  assert.ok(detail.allowed_fields.includes("base_revision"));
+  assert.doesNotMatch(JSON.stringify(wrongDelta), /privateUnknownKey|privateValue|sensitive-source/);
+  const planError = await call("task_update", { ...update, business_plan: { rules: [{ model_id: "a", rule_id: "b", privateUnknownKey: true }] } });
+  assert.ok((planError.data as any).field_issues.some((item: any) => item.field === "business_plan.rules[0]" && item.allowed_fields.includes("delta_id")));
+  assert.doesNotMatch(JSON.stringify(planError), /privateUnknownKey/);
   const excessive = await call("task_update", { ...update, validation_plan: { checks: [{ ...check, timeout_ms: 600_001 }] } });
   assert.equal(excessive.code, "TASK_INPUT_INVALID");
   assert.match(excessive.diagnostics[0]!.message, /timeout_ms.*600000/);
