@@ -124,16 +124,18 @@ test("会话入口 Git 发现超时仍保留轻量入口，诊断指出具体检
   const prompt = await run(home, JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "ordinary-prompt",
     cwd: fixture.path, prompt: "看看这个接口有什么作用" }), true, { PATH: `${bin}:${process.env.PATH ?? ""}` });
   assert.deepEqual(JSON.parse(prompt.stdout), {});
-  const result = await run(home, JSON.stringify({ hook_event_name: "SessionStart", session_id: "slow-discovery",
-    turn_id: "slow-prompt", cwd: fixture.path, prompt: "更新账户业务" }), true,
-    { PATH: `${bin}:${process.env.PATH ?? ""}` });
-  const output = JSON.parse(result.stdout);
+  // 同时注入 2 秒 Git 查询和 450ms 写盘，稳定复现过去先等 150ms 再丢失超时原因的问题。
+  const output = runSlowSessionStart(home, { session_id: "slow-discovery", turn_id: "slow-prompt",
+    cwd: fixture.path, prompt: "更新账户业务" }, false, [bin, process.env.PATH].join(":"));
   assert.equal(output.hookSpecificOutput?.hookEventName, "SessionStart");
   assert.match(output.hookSpecificOutput?.additionalContext, /project_prepare/);
   assert.match(output.hookSpecificOutput?.additionalContext, /摘要尚未就绪/);
   assert.match(output.systemMessage, /HOOK_DEADLINE/);
   const writer = new DiagnosticWriter(home);
-  const deadline = (await writer.read()).events.find(event => event.reason_code === "HOOK_DEADLINE");
+  const delivered = (await writer.read()).events;
+  assert.equal(delivered.filter(event => event.event_name === "context.emitted").length, 1);
+  assert.equal(delivered.filter(event => event.reason_code === "HOOK_DEADLINE").length, 1);
+  const deadline = delivered.find(event => event.reason_code === "HOOK_DEADLINE");
   assert.ok(deadline);
   assert.equal(deadline.trace_id, await writer.opaque("slow-prompt"));
   assert.equal(deadline.attributes.event, "SessionStart");

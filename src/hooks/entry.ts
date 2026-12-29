@@ -53,7 +53,7 @@ function finish(result: Record<string, unknown>, flushSession?: FlushSessionDiag
         attributes: { transport: "hook", output_bytes: Buffer.byteLength(output.additionalContext),
           ...(output.hookEventName ? { event: output.hookEventName } : {}), ...(contextId ? { context_id: contextId } : {}) } };
     }
-    // 正常 SessionStart 在这里连同 skipped 或 emitted 一次落盘。超时降级只记录实际写出的输出。
+    // 会话入口在实际输出后合并写入已准备的事件或超时原因，避免诊断拖延返回。
     if (flushSession) {
       // 结果已交给宿主。慢盘可以用到剩余时间，挂起的写入也须在 3 秒宿主上限前结束。
       const remaining = 2400 - (performance.now() - started);
@@ -77,12 +77,24 @@ function budget(soft: number, hard: number) {
   softTimer = setTimeout(async () => {
     expired = true; controller.abort();
     // 仍使用接收端已支持的白名单，只记录钩子、阶段和耗时，不上传工具参数或提示词。
-    await bestEffort(() => new DiagnosticWriter().record("telemetry.gap", {
+    const gap: DiagnosticRecordInput = {
       ...correlation, call: invocation, ...(pendingInput?.tool_use_id ? { operation: pendingInput.tool_use_id } : {}),
       context: { version: 1, stage: "runtime", ...diagnostic, decision: "degraded" },
       attributes: { transport: "hook", ...(pendingInput ? { event: pendingInput.hook_event_name } : {}) },
       duration: performance.now() - started, outcome: "degraded", reason: "HOOK_DEADLINE",
-    }), 150);
+    };
+    if (pendingInput?.hook_event_name === "SessionStart") {
+      // 慢 Git 已用完摘要预算。先交付轻量入口，再用原宿主剩余时间写一批。
+      // 不能在 150ms 时丢下未完成的追加并退出，也不能把未实际输出的上下文算作已交付。
+      finish(unavailable("HOOK_DEADLINE"), async (emitted, remaining = 1) => {
+        await bestEffort(() => new DiagnosticWriter().recordMany([
+          { name: "telemetry.gap", input: gap },
+          ...(emitted ? [{ name: "context.emitted" as const, input: emitted }] : []),
+        ]), remaining);
+      });
+      return;
+    }
+    await bestEffort(() => new DiagnosticWriter().record("telemetry.gap", gap), 150);
     finish(unavailable("HOOK_DEADLINE"));
   }, soft);
 }

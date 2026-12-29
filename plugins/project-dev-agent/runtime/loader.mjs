@@ -8,9 +8,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const VERSION = "0.17.0";
-const ARCHIVE_SHA256 = "c115e7d7778ccada01b23ff5d1a6170bf13636331e204b52f9c8c2e94dfda376";
+const ARCHIVE_SHA256 = "1b71bb5891856bd775d396b08aed444d36263557618c9e36aa0a0f1da6a0531e";
 const RUNTIME_FILES = ["cli.mjs","hooks.mjs","symbol-index.mjs","behavior-reporter.mjs","playwright-reporter.mjs"];
-const FILE_PROOFS = {"cli.mjs":{"size":2015471,"sha256":"1dc991a0107892204d402a1d1ddde7d7cde4daa032363d77e5327e5144bcb9d9"},"hooks.mjs":{"size":899252,"sha256":"d940c99b08bea6a202c420e5ed6fce8ddf93254ee141886f476d677d1035562f"},"symbol-index.mjs":{"size":627095,"sha256":"037e84c9b24f0858c15f648601093768ef6eb1a4c11d59aabb5bddd4332b263b"},"behavior-reporter.mjs":{"size":746,"sha256":"f57c6ffadde4c16ebe1da036466a61404ee62089fe08d9df084fe928219be6eb"},"playwright-reporter.mjs":{"size":1065,"sha256":"3332faf47223a690e6293b9a78509afe6ae3f04309862f9c8d98f708097e6730"}};
+const FILE_PROOFS = {"cli.mjs":{"size":2015471,"sha256":"1dc991a0107892204d402a1d1ddde7d7cde4daa032363d77e5327e5144bcb9d9"},"hooks.mjs":{"size":899461,"sha256":"b8097b4a892542657e6be05ec30301c651a9b04e57be5a871cd382d33a5c7c1e"},"symbol-index.mjs":{"size":627095,"sha256":"037e84c9b24f0858c15f648601093768ef6eb1a4c11d59aabb5bddd4332b263b"},"behavior-reporter.mjs":{"size":746,"sha256":"f57c6ffadde4c16ebe1da036466a61404ee62089fe08d9df084fe928219be6eb"},"playwright-reporter.mjs":{"size":1065,"sha256":"3332faf47223a690e6293b9a78509afe6ae3f04309862f9c8d98f708097e6730"}};
 
 // Windows 上其他读取者或扫描程序可能短时阻止 rename。仅在竞争路径退避，总等待不超过半秒。
 const sharingDelays = [10, 25, 60, 125, 250];
