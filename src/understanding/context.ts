@@ -34,10 +34,14 @@ export function moduleSummary(entries: MapFile[]) {
 }
 export async function projectContext(files: ProjectFiles, input: unknown, knowledge?: ProjectKnowledgeStatus) {
   const request = ContextInput.parse(input), map = await readMap(files);
-  if (!map) return { state: "not_scanned", files: [], models: [], modules: [], next_step: "请运行 project_scan 建立本地项目结构索引。" };
+  // 默认查询不加载导航模块。显式请求也只复用本轮已选中的模型、文件及核验结果。
+  const navigation = request.feature_map ? await import("../context/feature-map.js") : undefined;
+  if (!map) return { state: "not_scanned", files: [], models: [], modules: [],
+    ...(navigation ? { feature_map_v1: navigation.missingFeature("not_scanned") } : {}), next_step: "请运行 project_scan 建立本地项目结构索引。" };
   const { config } = await loadConfig(files);
   const paths = request.paths.filter((path) => !excluded(path, config));
-  if (request.paths.length && !paths.length) return { state: "paths_excluded", files: [], models: [], modules: [] };
+  if (request.paths.length && !paths.length) return { state: "paths_excluded", files: [], models: [], modules: [],
+    ...(navigation ? { feature_map_v1: navigation.missingFeature("paths_excluded") } : {}) };
   const entries = (await mapFiles(files, map)).filter((entry) => !excluded(entry.path, config));
   if (request.code_locations) {
     const stale = await readWorktreeHead(files.root) !== map.head || await mapConfigHash(files, config) !== map.config_hash;
@@ -92,7 +96,8 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
       return !!path && excluded(path, config);
     });
   });
-  const evidence = new ModelEvidence(files, config, new Map(entries.map((entry) => [entry.path, entry])), map.repo_identity);
+  const index = new Map(entries.map((entry) => [entry.path, entry]));
+  const evidence = new ModelEvidence(files, config, index, map.repo_identity);
   const projection = request.view === "compact" && !request.model_id && process.env.PROJECT_DEV_IMPLEMENTATION_VIEW !== "off"
     ? new ImplementationView() : undefined;
   const visible = (path: string) => !excluded(path, config);
@@ -108,6 +113,7 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
       : eligibleModels.find(entry => entry.id === request.model_id) ?? reviewCandidates.find(entry => entry.id === request.model_id);
     if (!model && !historical && selection && selection.state !== "matched") {
       return { state: "needs_review", files: [], models: [], modules: [], scan_id: map.scan_id,
+        ...(navigation ? { feature_map_v1: navigation.missingFeature("needs_review") } : {}),
         model_selection: selection, next_step: "按 model_snapshot_id 查看候选，核对当前源码后再修订。" };
     }
     if (!model) throw new AppError("PROJECT_MODEL_NOT_FOUND", "未找到可访问的业务模型，请重新查询当前模型列表");
@@ -124,11 +130,15 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
     }));
     const stale = await readWorktreeHead(files.root) !== map.head
       || await mapConfigHash(files, config) !== map.config_hash || pathStates.some((state) => state !== "current" && state !== "missing_after_scan");
-    return { state: stale ? "needs_rescan" : detail.status === "needs_review" ? "needs_review" : map.coverage.complete ? "indexed" : "partial", scan_id: map.scan_id,
+    const state = stale ? "needs_rescan" : detail.status === "needs_review" ? "needs_review" : map.coverage.complete ? "indexed" : "partial";
+    const model_audit = auditModels(eligibleModels, new Set([model.id]));
+    return { state, scan_id: map.scan_id,
       files: [], modules: [], models: [{ ...detail, ...(reviewOnly ? { review_only: true } : {}), ...(historical ? { historical_snapshot_id: request.model_snapshot_id } :
         worktree.snapshotIds.has(model.id) ? { current_snapshot_id: worktree.snapshotIds.get(model.id) } : {}) }],
       models_truncated: detail.content_truncated, next_model_offset: null,
-      model_audit: auditModels(eligibleModels, new Set([model.id])),
+      model_audit,
+      ...(navigation && { feature_map_v1: navigation.featureMap({ views: [detail], audit: model_audit, index,
+        files: [], paths, terms, modules: request.modules, state, byId: true }) }),
       business_graph: businessGraph(eligibleModels, new Set([model.id]), request.relation_depth),
       ...(request.rule_ids && !reviewOnly ? { business_checks: businessScenarios([detail]) } : {}),
       report: ".project-dev/local/understanding/report.html", limitations: "模型仍是候选。请核对当前源码、适用范围和待确认问题，不能把来源匹配当成业务结论已确认。" };
@@ -159,11 +169,14 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
     details_request: { model_id: model.id, model_revision: model.revision },
   }));
   const modelResults: Record<string, unknown>[] = [];
+  const directViews: Awaited<ReturnType<typeof materializeModel>>[] | undefined = navigation ? [] : undefined;
   let modelBytes = 2;
   const page = rankedModels.slice(request.model_offset, request.model_offset + 5);
   for (const { model } of page) {
     const view = await materialize(model);
     const reviewOnly = reviewCandidates.some(candidate => candidate.id === model.id);
+    // 通过关联边扩展出的模型和仅供复核的历史记录都不能成为操作入口。
+    if (directViews && !reviewOnly && directIds.has(model.id)) directViews.push(view);
     const full = reviewOnly ? { ...view, status: "needs_review", review_only: true } : view;
     const details_request = { model_id: model.id, model_revision: model.revision };
     // 给本页后续摘要预留容量，避免一个大模型截断整个列表，也不截掉业务流程的中间文本。
@@ -201,14 +214,18 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
     : state === "needs_review"
     ? "当前查询包含待复核的模型或来源；先按 review_candidates 和 next_step 核对详情，再继续修改。"
     : "先阅读命中源码和 implementation_context，再登记任务范围。";
+  const model_audit = auditModels(eligibleModels, new Set(page.map(item => item.model.id)));
+  const unindexed_paths = paths.filter((path) => !entries.some((entry) => intersects(path, entry.path)));
   return { state, scan_id: map.scan_id, next_step,
     implementation_context: implementation, ...(projection ? { implementation_view_v1: projection.result() } : {}),
-    model_audit: auditModels(eligibleModels, new Set(page.map(item => item.model.id))),
+    model_audit,
+    ...(navigation && directViews && { feature_map_v1: navigation.featureMap({ views: directViews, audit: model_audit, index,
+      files: fileResults, paths, terms, modules: request.modules, state: unindexed_paths.length ? "unindexed_path" : state, byId: false }) }),
     business_graph: graph,
     impact: impactCandidates(entries, eligibleModels, paths.length ? paths : selected.slice(0, request.limit).map(item => item.entry.path)),
     snapshot: { head: map.head, scanned_at: map.scanned_at, coverage: map.coverage }, files: fileResults,
     files_truncated: matched.length > request.limit || relatedTotal > 10 || fileResults.length < selected.length,
-    unindexed_paths: paths.filter((path) => !entries.some((entry) => intersects(path, entry.path))),
+    unindexed_paths,
     modules: modules.slice(0, 40), modules_truncated: modules.length > 40,
     models: modelResults, review_candidates: reviewViews, review_candidates_truncated: reviewRanked.length > reviewViews.length, models_truncated: rankedModels.length > request.model_offset + modelResults.length || modelResults.some((model) => model.content_truncated),
     next_model_offset: rankedModels.length > request.model_offset + modelResults.length ? request.model_offset + modelResults.length : null,

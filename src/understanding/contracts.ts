@@ -29,6 +29,7 @@ export const ScanInput = z.object({}).strict();
 export const ContextInput = z.object({ query: z.string().trim().max(2_000).default(""), paths: z.array(ConcretePath).max(30).default([]).describe("每次最多 30 条路径，超出时分组查询"),
   task_id: IdSchema.optional().describe("紧凑实现视图中可传本聊天已知的活跃任务 ID，以便核对已登记的修改、保护和测试位置"),
   view: z.enum(["compact", "full"]).default("full").describe("日常实现查询使用 compact，只展开命中来源与模型入口；full 保留完整查询结构"),
+  feature_map: z.boolean().optional().describe("显式传 true，按当前路径、查询或模型返回 feature_map_v1。仅导航到已有入口、条件、流程、预期与测试，缺失或冲突见 gaps"),
   modules: z.array(z.string().max(200)).max(20).default([]), limit: z.number().int().min(1).max(20).default(10),
   model_offset: z.number().int().min(0).max(200).default(0).describe("模型列表的分页起点；使用上次返回的 next_model_offset"),
   relation_depth: z.number().int().min(1).max(2).default(1).describe("业务关系展开层数，默认一层，最多两层；超出预算会明确截断"),
@@ -43,4 +44,6 @@ export const ContextInput = z.object({ query: z.string().trim().max(2_000).defau
     ctx.addIssue({ code: "custom", message: "任务计划位置只随 compact 实现视图返回" });
   if ((value.rule_ids || value.model_snapshot_id) && !value.model_id) ctx.addIssue({ code: "custom", message: "按规则或快照读取需要 model_id" });
   if (value.code_locations && value.model_id) ctx.addIssue({ code: "custom", message: "代码位置查询与模型详情分开调用" });
+  // 代码位置查询不读取模型，不能为了生成导航改变它的读取范围。
+  if (value.code_locations && value.feature_map) ctx.addIssue({ code: "custom", message: "功能地图随实现查询或模型详情返回，与代码位置查询分开调用" });
 });

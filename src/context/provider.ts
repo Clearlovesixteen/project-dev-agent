@@ -80,7 +80,10 @@ export async function provideContext(files: ProjectFiles, input: unknown) {
     const unindexed = previewEntries(indexed?.unindexed_paths ?? [], 1_200);
     const view = indexed?.implementation_view_v1;
     const viewBytes = view ? Buffer.byteLength(JSON.stringify(view)) : 0;
-    const compact = JSON.parse(boundedSummary(data, 10_850 - viewBytes - Buffer.byteLength(JSON.stringify(knowledge_context)) - Buffer.byteLength(JSON.stringify(unindexed.items))));
+    // 功能地图只在显式请求时占用紧凑视图预算，不另开检索或扩大响应上限。
+    const feature = "feature_map_v1" in context ? context.feature_map_v1 : undefined;
+    const featureBytes = feature ? Buffer.byteLength(JSON.stringify({ feature_map_v1: feature })) : 0;
+    const compact = JSON.parse(boundedSummary(data, 10_850 - viewBytes - featureBytes - Buffer.byteLength(JSON.stringify(knowledge_context)) - Buffer.byteLength(JSON.stringify(unindexed.items))));
     const { candidates, ...implementation } = compact.implementation;
     const original = indexed?.implementation_context?.implementation_candidates;
     const omitted = Math.max(0, (original?.eligible_count ?? 0) - candidates.length);
@@ -89,13 +92,14 @@ export async function provideContext(files: ProjectFiles, input: unknown) {
     const viewTruncated = view && [view.modify, view.reuse, view.protect, view.verify, view.inspect, view.preserved_behaviors].some(group => group.omitted > 0);
     const summary = { state: data.state, scan_id: compact.scan_id, context_query_kind,
       ...(view ? { implementation_view_v1: view } : {}),
+      ...(feature ? { feature_map_v1: feature } : {}),
       ...(indexed?.implementation_context ? { implementation_context: { ...implementation, implementation_candidates: { candidates, shown: candidates.length,
         omitted, coverage_unknown: coverageUnknown, truncated: omitted > 0 } } } : {}),
       files: compact.files, models: compact.models, review_candidates: compact.review_candidates, knowledge_context, business_links: compact.business_links,
       unindexed_paths: unindexed.items, unindexed_paths_truncated: unindexed.truncated, project_knowledge: compact.project_knowledge,
       ...(reviews ? { rule_reviews: { review_ids: reviews.items.slice(0, 2).map(item => item.review_id), omitted: reviews.omitted + Math.max(0, reviews.items.length - 2) } } : {}),
-      projection: "compact", coverage_unknown: coverageUnknown, truncated: compact.truncated || unindexed.truncated || knowledge_context.truncated || !!viewTruncated || omitted > 0 || !!reviews && reviews.items.length + reviews.omitted > 2,
-      next_step: context.next_step ?? "先读命中位置。涉及业务规则时按 model_id 与 rule_ids 展开对应条件和依据。"};
+      projection: "compact", coverage_unknown: coverageUnknown, truncated: compact.truncated || unindexed.truncated || knowledge_context.truncated || !!viewTruncated || !!feature?.truncated || omitted > 0 || !!reviews && reviews.items.length + reviews.omitted > 2,
+      next_step: ("next_step" in context ? context.next_step : undefined) ?? "先读命中位置。涉及业务规则时按 model_id 与 rule_ids 展开对应条件和依据。"};
     return { ...summary, provider_version: 1, context_id: digest(JSON.stringify(summary)) };
   }
   return { ...data, provider_version: 1, context_id: digest(JSON.stringify(data)) };

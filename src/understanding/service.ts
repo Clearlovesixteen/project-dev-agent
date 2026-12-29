@@ -96,16 +96,18 @@ export class UnderstandingService {
       const shared = data.project_knowledge;
       const sharedIncomplete = shared && !["not_initialized", "empty", "matched"].includes(shared.state);
       const incomplete = ["not_scanned", "needs_rescan", "needs_review", "partial"].includes(data.state) || sharedIncomplete;
+      // 符号查询和模型详情不一定有下一步建议，仍沿用相应状态的默认说明。
+      const nextStep = "next_step" in data ? data.next_step : undefined;
       const diagnostic = sharedIncomplete
         ? { code: "PROJECT_KNOWLEDGE_REVIEW_PENDING", message: shared?.message ?? "部分业务模型缺少唯一适用的证据。已核验的规则和源码入口仍可分别查看。" }
         : data.state === "not_scanned"
-        ? { code: "PROJECT_CONTEXT_NOT_SCANNED", message: data.next_step ?? "请先运行 project_scan，再重新查询 project_context。" }
+        ? { code: "PROJECT_CONTEXT_NOT_SCANNED", message: nextStep ?? "请先运行 project_scan，再重新查询 project_context。" }
         : data.state === "needs_rescan"
-        ? { code: "PROJECT_CONTEXT_NEEDS_RESCAN", message: data.next_step ?? "请先运行 project_scan，再重新查询 project_context。" }
+        ? { code: "PROJECT_CONTEXT_NEEDS_RESCAN", message: nextStep ?? "请先运行 project_scan，再重新查询 project_context。" }
         : data.state === "partial"
-        ? { code: "PROJECT_CONTEXT_PARTIAL", message: data.next_step ?? "当前结构索引覆盖不完整，请核对 coverage 后按需运行 project_scan。" }
+        ? { code: "PROJECT_CONTEXT_PARTIAL", message: nextStep ?? "当前结构索引覆盖不完整，请核对 coverage 后按需运行 project_scan。" }
         : data.state === "needs_review"
-        ? { code: "PROJECT_CONTEXT_NEEDS_REVIEW", message: data.next_step ?? "请核对待复核条目，再继续修改。" }
+        ? { code: "PROJECT_CONTEXT_NEEDS_REVIEW", message: nextStep ?? "请核对待复核条目，再继续修改。" }
         : undefined;
       return { outcome: incomplete ? "incomplete" : "ok", code: "PROJECT_CONTEXT", data,
         diagnostics: diagnostic ? [diagnostic] : [] };
