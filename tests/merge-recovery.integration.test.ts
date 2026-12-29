@@ -77,7 +77,7 @@ test("真实单锁文件UU冲突：task_open不能与指定来源restore形成�
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" } });
   const started = performance.now();
   const actual = await new Promise<any>((resolve, reject) => {
-    const child = spawn(process.execPath, [entry], { env: { ...process.env, CODEX_HOME: s.home }, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [entry], { env: { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: s.home }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = ""; const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("真实钩子未退出")); }, 8000);
     child.stdout.on("data", data => stdout += data); child.stderr.on("data", data => stderr += data);
     child.on("error", reject); child.on("close", code => { clearTimeout(timer); try { assert.equal(code, 0, stderr); assert.equal(stderr, ""); resolve(JSON.parse(stdout)); } catch (error) { reject(error); } });
@@ -106,7 +106,7 @@ test("真实单锁文件UU冲突：task_open不能与指定来源restore形成�
   const validation = `node /installed/project-dev-agent/runtime/cli.mjs validation run --project '${s.fixture.path}' --task-id ${task.id} --check-id project-tests`;
   assert.notEqual(((await s.write(validation)).hookSpecificOutput as any)?.permissionDecision, "deny");
   const cli = fileURLToPath(new URL("../src/cli.js", import.meta.url));
-  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: s.home }; delete env.NODE_TEST_CONTEXT;
+  const env: NodeJS.ProcessEnv = { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: s.home }; delete env.NODE_TEST_CONTEXT;
   const run = JSON.parse(execFileSync(process.execPath, [cli, "validation", "run", "--project", s.fixture.path, "--task-id", task.id, "--check-id", "project-tests"], { env, encoding: "utf8", timeout: 30000 }));
   assert.equal(run.outcome, "ok", JSON.stringify(run)); assert.equal(run.data.exit_code, 0); assert.match(run.data.output, /# fail 0/);
   const evidence = [{ kind: "manual", reference: "pnpm-lock.yaml", summary: "实际核对指定来源锁文件内容、零未合并条目与真实样例测试" }];

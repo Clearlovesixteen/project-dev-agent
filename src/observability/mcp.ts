@@ -1,3 +1,4 @@
+import { timed } from "./timings.js";
 import { inputDiagnosticContext } from "./tool-context.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { EventAttributes } from "./contracts.js";
@@ -53,28 +54,34 @@ export function instrumentMcp(server: McpServer, home?: string) {
       const tool = EventAttributes.shape.tool.unwrap().safeParse(name);
       const invoke = async () => handler(...received);
       return interactionStorage.run(interaction, async () => {
+        const startedAt = Date.now();
+        const registerParticipation = async (result: unknown) => {
+          // 修改前检查的本地状态不属于遥测。关闭诊断仍维护它；更新失败须明确说明，
+          // 但不能把已成功的业务写入改成 error，诱使调用方重复执行已完成的动作。
+          if (raw && typeof raw === "object" && "project" in raw && typeof raw.project === "string" && interaction) {
+            const envelope = result as { structuredContent?: { outcome?: string; data?: Record<string, unknown>; diagnostics?: { code: string; message: string }[] }; content?: { type: string; text?: string }[] };
+            // 入口项目校验始终执行。只有确实会更新参与记录时，才在工具完成后重新确认所属分支。
+            if (envelope.structuredContent && envelope.structuredContent.outcome !== "error"
+              && needsParticipation(name, envelope.structuredContent.data)) {
+              try {
+                const project = raw.project, user = interaction, content = envelope.structuredContent;
+                await timed("participation", async () => {
+                  const binding = await bindWorktree(project);
+                  await new ParticipationStore(home).observedTool(binding.root, user, binding.branch, name, content, startedAt);
+                });
+              } catch {
+                envelope.structuredContent.diagnostics?.push({ code: "PARTICIPATION_STATE_UNAVAILABLE", message: "业务调用结果已保留，但本轮参与状态未能保存；后续修改前须核对插件运行目录，不能重复执行已完成写入。" });
+                const text = envelope.content?.find(item => item.type === "text");
+                if (text) text.text = JSON.stringify(envelope.structuredContent);
+              }
+            }
+          }
+        };
         const result = tool.success ? await observeTool(writer, tool.data,
           raw && typeof raw === "object" && "project" in raw && typeof raw.project === "string" ? raw.project : undefined, invoke, "mcp", {
             context: inputDiagnosticContext(name, raw),
             ...(raw && typeof raw === "object" && "task_id" in raw && typeof raw.task_id === "string" ? { task_id: raw.task_id } : {}),
-          }) : await invoke();
-        // 修改前检查的本地状态不属于遥测。关闭诊断仍维护它；更新失败须明确说明，
-        // 但不能把已成功的业务写入改成 error，诱使调用方重复执行已完成的动作。
-        if (raw && typeof raw === "object" && "project" in raw && typeof raw.project === "string" && interaction) {
-          const envelope = result as { structuredContent?: { outcome?: string; data?: Record<string, unknown>; diagnostics?: { code: string; message: string }[] }; content?: { type: string; text?: string }[] };
-          // 入口项目校验始终执行。只有确实会更新参与记录时，才在工具完成后重新确认所属分支。
-          if (envelope.structuredContent && envelope.structuredContent.outcome !== "error"
-            && needsParticipation(name, envelope.structuredContent.data)) {
-            try {
-              const binding = await bindWorktree(raw.project);
-              await new ParticipationStore(home).observedTool(binding.root, interaction, binding.branch, name, envelope.structuredContent);
-            } catch {
-              envelope.structuredContent.diagnostics?.push({ code: "PARTICIPATION_STATE_UNAVAILABLE", message: "业务调用结果已保留，但本轮参与状态未能保存；后续修改前须核对插件运行目录，不能重复执行已完成写入。" });
-              const text = envelope.content?.find(item => item.type === "text");
-              if (text) text.text = JSON.stringify(envelope.structuredContent);
-            }
-          }
-        }
+          }, registerParticipation) : await invoke();
         // 诊断适配失败不能改变已经完成的业务调用；回执匹配也不等于模型真的采用了内容。
         await bestEffort(async () => {
         try {

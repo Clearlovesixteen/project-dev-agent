@@ -18,7 +18,7 @@ test("STDIO history tools expose pending analysis, persist a quoted habit and re
   const client = new Client({ name: "history-integration", version: "1.0.0" });
   t.after(() => client.close());
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-  env.CODEX_HOME = home; delete env.NODE_TEST_CONTEXT;
+  env.PROJECT_DEV_TEST_ISOLATION = "1"; env.CODEX_HOME = home; delete env.NODE_TEST_CONTEXT;
   await client.connect(new StdioClientTransport({ command: process.execPath, env,
     args: [fileURLToPath(new URL("../src/cli.js", import.meta.url)), "serve", "--project", fixture.path], stderr: "pipe" }));
   const call = async (name: string, input: Record<string, unknown>) => ToolResultSchema.parse((await client.callTool({ name, arguments: input })).structuredContent);

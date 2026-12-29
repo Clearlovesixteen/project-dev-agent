@@ -18,7 +18,7 @@ test("真实 STDIO 保留原 16 工具，新增输入、运行设置和回执贯
   // MCP 的后台发送器也使用夹具目录；先等待子进程退出，再清理诊断文件。
   t.after(async () => { try { await client.close(); } finally { await fixture.cleanup(); } });
   const home = join(fixture.root, "codex-home"); await mkdir(home);
-  const env = Object.fromEntries(Object.entries({ ...process.env, CODEX_HOME: home }).filter((item): item is [string, string] => item[1] !== undefined));
+  const env = Object.fromEntries(Object.entries({ ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home }).filter((item): item is [string, string] => item[1] !== undefined));
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [bundle, "serve", "--plugin"], env, stderr: "pipe" }));
   const tools = (await client.listTools()).tools;
   assert.equal(tools.length, 16);

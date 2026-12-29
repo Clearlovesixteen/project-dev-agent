@@ -3,8 +3,11 @@ import { AppError } from "../domain/error.js";
 import { CurrentObjectIndexSchema, ObjectEnvelopeSchema, OperationRecordSchema, SnapshotPointerSchema, TransactionRecordSchema, type CurrentObjectIndex, type ObjectEnvelope, type OperationRecord, type SnapshotPointer, type TransactionRecord } from "./contracts.js";
 import { modelObjectIndex } from "./model-object-index.js";
 import { RepositoryFiles } from "./repository-files.js";
+import { verifiedJson } from "../storage/validated-json.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+// 对象 ID 只描述正文，必须以整份封装的实际字节作缓存键，不能忽略类型、父版本等变化。
+const parseObject = verifiedJson(2 * 1024 * 1024, raw => ObjectEnvelopeSchema.parse(JSON.parse(raw)));
 
 export interface PublishInput {
   operation_id: string;
@@ -203,7 +206,7 @@ export class ProjectKnowledgeRepository {
 
   async readObject(objectId: string): Promise<ObjectEnvelope> {
     const raw = await this.files.read(`objects/${objectId}.json`);
-    const object = ObjectEnvelopeSchema.parse(JSON.parse(raw));
+    const object = parseObject(this.files.root, raw);
     if (object.object_id !== objectId) throw new AppError("PROJECT_KNOWLEDGE_OBJECT_CORRUPT", `对象 ID 不匹配：${objectId}`);
     if (digest(JSON.stringify(object.content)) !== objectId) throw new AppError("PROJECT_KNOWLEDGE_OBJECT_CORRUPT", `对象内容哈希不匹配：${objectId}`);
     return object;

@@ -131,6 +131,11 @@ test("真实发布钩子：nl和stdin范围阅读在无任务或其他会话任�
       const denied = (await s.run(command)).hookSpecificOutput;
       assert.equal(denied?.permissionDecision, "deny", command);
       assert.match(denied.permissionDecisionReason, openTask ? /本分支任务属于另一聊天/ : /本分支没有活跃任务/);
+      // 动态写入即使登记任务依然无法核对范围，两个限制要在同一次反馈中明确。
+      if (!openTask && command.includes("node -e")) {
+        assert.match(denied.permissionDecisionReason, /无法可靠识别 shell 写入目标/);
+        assert.match(denied.permissionDecisionReason, /仅在确认需要修改时/);
+      }
     }
     if (process.platform !== "win32") {
       const actual = await execute("/bin/sh", ["-c", "nl -ba src/auth.js | sed -n '1,2p'"], { cwd: s.fixture.path, env: s.env, timeout: 15000 });

@@ -1,3 +1,4 @@
+import { timed } from "./observability/timings.js";
 import { guidedRepair } from "./repair/service.js";
 import { reviewCounterexamples } from "./review/counterexamples.js";
 import { acceptanceCoverage } from "./quality/acceptance-coverage.js";
@@ -53,7 +54,8 @@ import { assertEnhancedModelWrites } from "./runtime/business-model-release.js";
 import { guidanceEnabled } from "./runtime/guidance-release.js";
 import { VERSION } from "./version.js";
 import { IdSchema } from "./domain/common.js";
-import { validationRuns } from "./quality/validation-store.js";
+import { validationRuns, type ValidationCommitGuard } from "./quality/validation-store.js";
+import { matchesValidationSnapshot } from "./quality/validation-scope.js";
 import {
   qualityReview,
   projectEvaluation,
@@ -696,6 +698,7 @@ export class TaskService {
       // 只从本次实际执行的关闭审查摘取结果，任务持久化及完整响应沿用原结构。
       let closureReceipt: Record<string, unknown> | undefined;
       let verifiedReviewSnapshot: string | undefined;
+      const validationGuard: ValidationCommitGuard = {};
       const candidate = await (async (current) => {
           if (request.phase !== "aborted") assertEnhancedModelWrites(!!request.business_plan || !!request.business_plan_recovery || !!current.business_model_policy
             || !!current.business_plans?.length || !!current.business_deltas?.some(delta => enhancedBusinessDelta(delta.input)));
@@ -767,8 +770,9 @@ export class TaskService {
                 item.outcome === "not_run" ||
                 (item.outcome === "passed" &&
                   (run.state !== "passed" ||
-                    run.start_snapshot !== snapshot?.hash ||
-                    run.end_snapshot !== snapshot.hash)) ||
+                    !snapshot || !(await matchesValidationSnapshot(
+                      new ProjectFiles(this.binding.root), current, run, snapshot.hash,
+                    )))) ||
                 (item.outcome === "failed" && run.state === "passed")
               )
                 throw new AppError(
@@ -923,7 +927,7 @@ export class TaskService {
               throw new AppError("BUSINESS_RECOVERY_NOT_APPLICABLE", "在有业务计划要求的活跃原任务中单独申请事后复核。");
             if (!request.review_snapshot) throw new AppError("REVIEW_SNAPSHOT_REQUIRED", "事后复核须提交完整 task_check 返回的当前快照。");
             const history = current.business_plan_recoveries ?? [];
-            const execution = await validationReview(this.binding, current, snapshot.hash, snapshot.paths);
+            const execution = await validationReview(this.binding, current, snapshot.hash, snapshot.paths, undefined, validationGuard);
             const receipt = await verifyBusinessRecovery(this.binding, current, snapshot.hash, snapshot.paths, execution, request.business_plan_recovery, history.at(-1));
             if ((await reviewSnapshot(this.binding, current.baseline_head, current.workspace_baseline)).hash !== snapshot.hash)
               throw new AppError("REVIEW_SNAPSHOT_CHANGED", "事后复核期间工作树发生变化，请重新核对。");
@@ -984,7 +988,7 @@ export class TaskService {
               );
             }
             const selected = next.strict_acceptance_fingerprint ? new Map<string, ValidationRun>() : undefined;
-            const execution = await validationReview(this.binding, next, snapshot.hash, snapshot.paths, selected);
+            const execution = await validationReview(this.binding, next, snapshot.hash, snapshot.paths, selected, validationGuard);
             assertValidationReview(execution);
             const business = await businessPlanReview(this.binding, next, snapshot.hash, snapshot.paths, execution, selected);
             assertBusinessPlan(business);
@@ -1006,7 +1010,13 @@ export class TaskService {
         })(prior);
       const modelIntents = candidate.phase === "closed" && verifiedReviewSnapshot
         ? await stageModelVerification(this.binding, candidate, request.expected_revision + 1, verifiedReviewSnapshot) : [];
-      const saved = await this.store.updateCandidate(request.task_id, request.expected_revision, candidate);
+      // 验证启动不递增任务版本。关闭和事后复核需在短事务内确认运行清单没有变化。
+      const saved = validationGuard.verify
+        ? await this.store.update(request.task_id, request.expected_revision, async () => {
+          await validationGuard.verify!();
+          return candidate;
+        })
+        : await this.store.updateCandidate(request.task_id, request.expected_revision, candidate);
       const verificationDiagnostics = await finishModelVerification(this.binding, modelIntents, saved);
       const sync = await this.syncRequirementGroup(saved, "update");
       return {
@@ -1096,7 +1106,7 @@ export class TaskService {
           outcome: "incomplete", code: "TASK_INACTIVE", data: { mode: "resume", task_id, revision: task.revision, phase: task.phase },
           diagnostics: [{ code: "TASK_INACTIVE", message: "此任务已结束或挂起，不能在本轮直接续接。" }, ...writeback],
         };
-        await assertBaseline(this.binding, task);
+        await timed("baseline", () => assertBaseline(this.binding, task));
         // 查询不预留修复额度。对外的预留、撤销必须走 task_update，并在任务锁内再次匹配修订。
         if (request.guided_repair && request.guided_repair.action !== "status") {
           assertTaskOwner(task);
@@ -1137,13 +1147,13 @@ export class TaskService {
       let changed: string[];
       let snapshot: string;
       try {
-        await assertBaseline(this.binding, task);
+        await timed("baseline", () => assertBaseline(this.binding, task));
         if (task.workspace_baseline?.merge_recovery) await assertMergeResolved(this.binding, task.workspace_baseline.merge_recovery);
-        const current = await reviewSnapshot(
+        const current = await timed("snapshot", () => reviewSnapshot(
           this.binding,
           task.baseline_head,
           task.workspace_baseline,
-        );
+        ));
         changed = current.paths;
         snapshot = current.hash;
       } catch (error: unknown) {
@@ -1189,11 +1199,11 @@ export class TaskService {
       const [reuse, implementation, execution] = await Promise.all([
         requestReuseReview(this.binding, task, changed),
         implementationBasisReview(this.binding, task, snapshot),
-        validationReview(this.binding, task, snapshot, changed, selectedRuns),
+        timed("execution", () => validationReview(this.binding, task, snapshot, changed, selectedRuns)),
       ]);
       const nextActions = implementationReviewActions(implementation);
       const [businessPlan, businessDelta, feedback] = await Promise.all([
-        businessPlanReview(this.binding, task, snapshot, changed, execution, selectedRuns),
+        timed("business", () => businessPlanReview(this.binding, task, snapshot, changed, execution, selectedRuns)),
         businessDeltaReview(this.binding, task, snapshot),
         feedbackReview(this.binding, task, snapshot),
       ]);
@@ -1209,7 +1219,7 @@ export class TaskService {
       const [requirements, business_assessment, quality] = await Promise.all([
         requirementReview(this.binding, task),
         businessAssessmentReview(this.binding, task),
-        qualityReview(this.binding, task, changed, snapshot),
+        timed("quality", () => qualityReview(this.binding, task, changed, snapshot)),
       ]);
       // 命令通过只证明执行结果。业务绑定是否有效与关闭门禁使用同一份逐项核对逻辑。
       const checks = "business_checks" in quality ? quality.business_checks : undefined;

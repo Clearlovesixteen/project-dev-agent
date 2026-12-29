@@ -131,3 +131,53 @@ test("切换分支创建新任务保留旧分支任务，切回后恢复原任�
   const checked = await tasks.check({});
   assert.equal((checked.data as any)?.task_id, (first.data as any).id);
 });
+
+test("同一轮关闭 A 再开 B 不可借用旧查询，关闭后为 B 新查的依据可随开任务绑定", async t => {
+  const s = await setup(t), store = new ParticipationStore(s.home);
+  const actor = { session_id: "same-turn", turn_id: "same" };
+  const observe = (tool: string, data: Record<string, unknown>) =>
+    store.observedTool(s.fixture.path, actor, s.binding.branch, tool, { outcome: "ok", data });
+  const query = () => observe("project_context", { context_id: "a".repeat(64), state: "indexed", implementation_context: {} });
+  const read = () => store.read(s.fixture.path, actor, s.binding.branch);
+  await query();
+  await observe("task_open", { id: "A", phase: "active" });
+  assert.equal((await read())?.context_task, "A");
+  await observe("task_update", { id: "A", phase: "closed" });
+  await observe("task_open", { id: "B", phase: "active" });
+  assert.equal((await read())?.context_ready, false);
+  await query();
+  assert.equal((await read())?.context_task, "B");
+  await observe("task_update", { id: "B", phase: "closed" });
+  await query();
+  await observe("task_open", { id: "C", phase: "active" });
+  assert.equal((await read())?.context_ready, true);
+  assert.equal((await read())?.context_task, "C");
+});
+
+test("连续失败释放并发名额，先前的并行审查与轻量续接不能核销失败，后续完整审查保留真实在途工具", async t => {
+  const s = await setup(t), store = new ParticipationStore(s.home);
+  const actor = { session_id: "failed-turn", turn_id: "same" };
+  const read = () => store.read(s.fixture.path, actor, s.binding.branch);
+  const inspect = (started: number, mode: string) => store.observedTool(s.fixture.path, actor, s.binding.branch, "task_check", {
+    outcome: "incomplete", data: { task_id: "A", phase: "active", mode, ...(mode === "full" ? { review_snapshot: "b".repeat(64) } : {}) },
+  }, started);
+  await inspect(0, "resume");
+  await store.change(s.fixture.path, actor, s.binding.branch, state => state.pending_tools.push("still-running"));
+  for (let i = 0; i < 41; i++) {
+    const id = "write-" + i;
+    await store.change(s.fixture.path, actor, s.binding.branch, state => state.pending_tools.push(id));
+    assert.equal(await observeWriteResult({ hook_event_name: "PostToolUse", ...actor,
+      cwd: s.fixture.path, tool_name: "Bash", tool_use_id: id, tool_input: { command: "sed -i 's/a/b/' src/auth.js" },
+      tool_response: { success: false } }, s.binding, actor, s.home), "failed");
+  }
+  const failed = (await read())!.failed_write_at!;
+  assert.ok(failed);
+  await inspect(failed - 1, "full");
+  await inspect(failed + 1, "resume");
+  assert.equal((await read())?.failed_write_at, failed);
+  await inspect(failed + 1, "full");
+  const after = await read();
+  assert.equal(after?.failed_write_at, undefined);
+  assert.deepEqual(after?.pending_tools, ["still-running"]);
+  assert.equal(after?.write_calls, 0);
+});

@@ -16,7 +16,7 @@ assert.ok(codex, "需要实际 Codex CLI 的绝对路径");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const temp = await realpath(await mkdtemp(join(tmpdir(), "pda-local-hook-readiness-")));
 const home = join(temp, "codex-home"); await mkdir(home);
-const execute = promisify(execFile), env = { ...process.env, CODEX_HOME: home };
+const execute = promisify(execFile), env = { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home };
 const evidence = { verified_at: new Date().toISOString(), changes_user_configuration: false, changes_hook_trust: false,
   creates_model_session: false, executes_development_turn: false, result: "pending" };
 try {

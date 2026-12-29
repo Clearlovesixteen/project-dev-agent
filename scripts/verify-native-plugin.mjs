@@ -28,7 +28,7 @@ const workspaces = join(temporary, "workspaces");
 const pluginId = "project-dev-agent@project-dev-team";
 const execute = promisify(execFile);
 const tracePath = join(temporary, "git-trace.jsonl");
-const env = { ...process.env, CODEX_HOME: home, GIT_TRACE2_EVENT: tracePath };
+const env = { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home, GIT_TRACE2_EVENT: tracePath };
 const evidence = { verified_at: new Date().toISOString(), scenario: "Synthetic prior release to current release using native Git marketplace", steps: [] };
 const clients = [];
 let http;

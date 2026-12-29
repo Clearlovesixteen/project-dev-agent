@@ -13,6 +13,7 @@ import {
   proofPath,
   resolveValidationTargets,
   storedProofs,
+  type CheckProofs,
   type Criterion,
 } from "./validation-target.js";
 
@@ -57,6 +58,7 @@ export async function validationCheckState(
   binding: WorktreeBinding,
   plan: ValidationPlanRecord,
   criteria: Criteria,
+  onlyCheck?: string,
 ) {
   const files = new ProjectFiles(binding.root),
     saved = await storedProofs(files, plan);
@@ -73,8 +75,10 @@ export async function validationCheckState(
     }
     return state;
   }
-  const { proofs } = await resolveValidationTargets(files, plan.plan.checks, criteria, true);
-  for (const { id } of plan.plan.checks) {
+  // 单项运行只解析本次检查；缺少逐项指纹的历史计划仍在上面走整份核验。
+  const checks = onlyCheck === undefined ? plan.plan.checks : plan.plan.checks.filter(check => check.id === onlyCheck);
+  const { proofs } = await resolveValidationTargets(files, checks, criteria, true);
+  for (const { id } of checks) {
     // 旧版 v2 侧文件只有完整绑定。先验证当前完整计划，再从实物计算同口径的运行指纹。
     if (saved[id] && saved[id] === proofs[id] && saved["@target/" + id] === proofs["@target/" + id]) {
       current.add(id);
@@ -82,6 +86,15 @@ export async function validationCheckState(
     }
   }
   return state;
+}
+
+/** 在执行结束与事后审查使用同一个单项等价判断。业务绑定变化仍由命名证据独立复核。 */
+export function equivalentValidationCheck(id: string, prior: CheckProofs | undefined,
+  now: Awaited<ReturnType<typeof validationCheckState>>) {
+  const proof = now.saved?.[id], execution = now.execution.get(id);
+  if (!prior || !proof || !execution || !now.saved?.["@target/" + id]
+      || prior["@target/" + id] !== now.saved["@target/" + id]) return false;
+  return prior[id] === proof || (prior["@execution/" + id] ?? prior[id]) === execution;
 }
 
 /** 执行器仍要求整个当前验收定义匹配，不能用历史结果启动已过期的计划。 */

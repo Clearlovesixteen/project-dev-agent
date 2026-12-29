@@ -12,9 +12,12 @@ import { boundedSummary } from "./summary.js";
 import { compactKnowledge, previewEntries } from "./compact-knowledge.js";
 import { searchSupportContext } from "../knowledge/support-context.js";
 import type { ToolResult } from "../domain/result.js";
+import { timed } from "../observability/timings.js";
+import { rememberRefresh } from "./refresh-input.js";
+import { implementationContextReady } from "./implementation-status.js";
 
 /** 单次上下文查询共享只读文件结果，按读取上限分键，避免跨请求缓存过期源码。 */
-function requestFiles(files: ProjectFiles): ProjectFiles {
+function requestFiles(files: ProjectFiles, sources: Map<string, string>, chunks: Map<string, string>): ProjectFiles {
   const cache = new Map<string, Promise<string>>();
   return new Proxy(files, {
     get(target, property, receiver) {
@@ -23,7 +26,13 @@ function requestFiles(files: ProjectFiles): ProjectFiles {
         const key = `${relative}\0${maximum}`;
         const current = cache.get(key);
         if (current) return current;
-        const pending = target.read(relative, maximum);
+        const pending = target.read(relative, maximum).then(text => {
+          // 仅本次请求中使用；刷新依据来自本次实际读取，不能另读一份已变动的源码替代。
+          if (relative.startsWith(".project-dev/local/understanding/chunks/")
+            || relative === ".project-dev/local/understanding/models.json") chunks.set(relative, text);
+          else if (!relative.startsWith(".project-dev/")) sources.set(relative, digest(text));
+          return text;
+        });
         cache.set(key, pending);
         return pending;
       };
@@ -33,11 +42,12 @@ function requestFiles(files: ProjectFiles): ProjectFiles {
 
 /** 查询类型由服务根据请求判定，便于修改前检查区分开发依据与只读详情。 */
 export async function provideContext(files: ProjectFiles, input: unknown) {
-  files = requestFiles(files);
+  const sources = new Map<string, string>(), chunks = new Map<string, string>();
+  files = requestFiles(files, sources, chunks);
   const request = ContextInput.parse(input);
   // 本地结构和共享知识独立降级，查询不创建共享知识库。
   let project_knowledge: Awaited<ReturnType<typeof readProjectKnowledge>> | undefined;
-  try { project_knowledge = await readProjectKnowledge(await bindWorktree(files.root), request.model_id ? { modelId: request.model_id, relationDepth: request.relation_depth } : {}); }
+  try { project_knowledge = await timed("knowledge", async () => readProjectKnowledge(await bindWorktree(files.root), request.model_id ? { modelId: request.model_id, relationDepth: request.relation_depth } : {})); }
   catch (error) { project_knowledge = { state: "unavailable", snapshot_count: 0, message: error instanceof Error ? error.message : String(error) }; }
   if (project_knowledge?.selected_models?.length) {
     const { config } = await loadConfig(files);
@@ -73,6 +83,11 @@ export async function provideContext(files: ProjectFiles, input: unknown) {
     projectContext(files, request, project_knowledge), lookupKnowledge(),
   ]);
   const data = { ...context, context_query_kind, ...(knowledge ? { knowledge_context: knowledge.data } : {}), ...(project_knowledge ? { project_knowledge } : {}) };
+  // 续用元数据不写入面向模型的响应，也不改变 context_id。
+  const finish = <T extends object>(value: T): T => {
+    if (implementationContextReady(data)) rememberRefresh(value, data, sources, chunks);
+    return value;
+  };
   // 规则、纠正与历史共用详情查询的匹配逻辑，仅 compact 分摊载荷和读取预算。
   if (compactView) {
     const knowledge_context = compactKnowledge(knowledge, support, support ? request.paths.length - allowedPaths.length : 0);
@@ -100,7 +115,7 @@ export async function provideContext(files: ProjectFiles, input: unknown) {
       ...(reviews ? { rule_reviews: { review_ids: reviews.items.slice(0, 2).map(item => item.review_id), omitted: reviews.omitted + Math.max(0, reviews.items.length - 2) } } : {}),
       projection: "compact", coverage_unknown: coverageUnknown, truncated: compact.truncated || unindexed.truncated || knowledge_context.truncated || !!viewTruncated || !!feature?.truncated || omitted > 0 || !!reviews && reviews.items.length + reviews.omitted > 2,
       next_step: ("next_step" in context ? context.next_step : undefined) ?? "先读命中位置。涉及业务规则时按 model_id 与 rule_ids 展开对应条件和依据。"};
-    return { ...summary, provider_version: 1, context_id: digest(JSON.stringify(summary)) };
+    return finish({ ...summary, provider_version: 1, context_id: digest(JSON.stringify(summary)) });
   }
-  return { ...data, provider_version: 1, context_id: digest(JSON.stringify(data)) };
+  return finish({ ...data, provider_version: 1, context_id: digest(JSON.stringify(data)) });
 }

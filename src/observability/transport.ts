@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Agent, fetch, ProxyAgent, type Dispatcher, type Response } from "undici";
 import { z } from "zod";
+import { PUBLISHED_DIAGNOSTICS } from "../runtime/published-diagnostics.js";
+import { isolateDiagnosticTraffic, fixtureProxy } from "./test-isolation.js";
 import { BatchAcknowledgementV2 } from "./batch.js";
 
 const execute = promisify(execFile);
@@ -23,7 +25,8 @@ function excluded(url: URL, value: string) {
 }
 
 function proxyUrl(value: string) {
-  const url = new URL(value);
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error("UPLOAD_PROXY_INVALID"); }
   if (value.length > 4096 || !["http:", "https:"].includes(url.protocol) || url.pathname !== "/" || url.search || url.hash)
     throw new Error("UPLOAD_PROXY_INVALID");
   return url.href;
@@ -91,9 +94,12 @@ async function acknowledgement(response: Response, profile: 1 | 2) {
       if (bytes > 4096) throw new Error("UPLOAD_RESPONSE_LIMIT");
       chunks.push(part.value);
     }
-    const raw: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    return profile === 2 ? BatchAcknowledgementV2.parse(raw)
-      : z.object({ batch_id: z.string(), acknowledged: z.number().int().nonnegative() }).strict().parse(raw);
+    // 响应只保留白名单错误类别，不把回执正文和代理地址拼进本机或线上诊断。
+    try {
+      const raw: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      return profile === 2 ? BatchAcknowledgementV2.parse(raw)
+        : z.object({ batch_id: z.string(), acknowledged: z.number().int().nonnegative() }).strict().parse(raw);
+    } catch { throw new Error("UPLOAD_RESPONSE_INVALID"); }
   } finally { await reader.cancel().catch(() => {}); }
 }
 
@@ -114,7 +120,10 @@ export class DiagnosticTransport {
     try {
       input.signal.throwIfAborted();
       if (!this.agent) {
-        const proxy = await diagnosticProxy(input.endpoint, input.signal, this.options);
+        // 本地测试替身的目标是回环地址；真实域名在创建 Agent 及任何网络连接之前强制隔离。
+        const isolated = isolateDiagnosticTraffic() && this.origin === new URL(PUBLISHED_DIAGNOSTICS.endpoint).origin;
+        const proxy = isolated ? fixtureProxy() : await diagnosticProxy(input.endpoint, input.signal, this.options);
+        if (isolated && !proxy) throw new Error("UPLOAD_TEST_ISOLATED");
         this.agent = proxy ? new ProxyAgent({ uri: proxy, connections: 1 }) : new Agent({ connections: 1 });
       }
       // onConnect 发生在连接可用且请求即将交给 socket 时，涵盖代理选择、隧道与 TLS 建连这段预算。

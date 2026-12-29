@@ -1,4 +1,5 @@
 import { opendir } from "node:fs/promises";
+import { AppError } from "../domain/error.js";
 import { ProjectFiles, hasCode } from "../storage/project-files.js";
 import { IdSchema } from "../domain/common.js";
 import { ValidationRunSchema, type ValidationRun } from "./validation-contracts.js";
@@ -7,6 +8,7 @@ import { ReviewSnapshotSchema } from "../domain/common.js";
 
 // 每个任务的运行额度与目录枚举上限是两种不同的约束。
 export const MAX_VALIDATION_RUNS = 100;
+const MAX_VALIDATION_ENTRIES = 200;
 const Started = z.object({ id: IdSchema, task_id: IdSchema, check_id: IdSchema, plan_version: ReviewSnapshotSchema,
   started_at: z.string().datetime({ offset: true }), pid: z.number().int().positive() }).strict();
 
@@ -39,26 +41,55 @@ export async function saveValidationRun(files: ProjectFiles, run: ValidationRun)
   const data = ValidationRunSchema.parse(run);
   await files.create(`${directory(run.task_id)}/${IdSchema.parse(run.id)}.json`, JSON.stringify(data), 1_048_576);
 }
-export async function validationRuns(files: ProjectFiles, taskId: string) {
+/** 只枚举已发布的启动与结果文件。关闭事务用同一份清单逐名对照，避免依赖时间戳精度。 */
+async function inventory(files: ProjectFiles, taskId: string) {
+  const records = new Set<string>(), markers = new Set<string>();
+  const result = { records, markers, count: 0, truncated: false };
   let path: string;
   try { path = await files.path(directory(taskId)); }
-  catch (error) { if (hasCode(error, "ENOENT")) return { runs: [] as ValidationRun[], unfinished: [] as z.infer<typeof Started>[], truncated: false }; throw error; }
-  const runs: ValidationRun[] = [], folder = await opendir(path);
-  const starts: z.infer<typeof Started>[] = [];
-  let count = 0;
-  for await (const entry of folder) {
-    if (++count > 200) return { runs, unfinished: starts, truncated: true };
-    if (entry.name.endsWith(".running")) {
-      const id = IdSchema.parse(entry.name.slice(0, -8));
-      const start = Started.parse(JSON.parse(await files.read(`${directory(taskId)}/${id}.running`)));
-      if (start.id !== id || start.task_id !== taskId) throw new Error("验证启动记录与路径不匹配");
-      starts.push(start); continue;
-    }
-    if (!entry.name.endsWith(".json")) continue;
-    const id = IdSchema.parse(entry.name.slice(0, -5));
-    // 合法参数和输出经 JSON 转义后可能超过 256 KiB，读取上限覆盖契约允许的最坏情况。
-    const run = await readValidationRun(files, taskId, id);
-    runs.push(run);
+  catch (error) { if (hasCode(error, "ENOENT")) return result; throw error; }
+  for await (const entry of await opendir(path)) {
+    if (++result.count > MAX_VALIDATION_ENTRIES) { result.truncated = true; break; }
+    if (entry.name.endsWith(".running")) markers.add(IdSchema.parse(entry.name.slice(0, -8)));
+    else if (entry.name.endsWith(".json")) records.add(IdSchema.parse(entry.name.slice(0, -5)));
   }
-  return { runs, unfinished: starts.filter(start => !runs.some(run => run.id === start.id)), truncated: false };
+  return result;
+}
+
+// 仅在需要提交验收的请求内保留，不能被序列化到响应或任务文件。
+export interface ValidationCommitGuard { verify?: () => Promise<void> }
+
+/** 每个新检查会产生两条记录，已开始的进程各需一条结果记录。中断痕迹也占目录名额。 */
+export function validationCapacityReached(count: number, completed: number, active: number) {
+  return completed + active >= MAX_VALIDATION_RUNS || count + active + 2 > MAX_VALIDATION_ENTRIES;
+}
+
+export async function validationRuns(files: ProjectFiles, taskId: string, guard?: ValidationCommitGuard) {
+  const { records, markers, count, truncated } = await inventory(files, taskId);
+  const runs: ValidationRun[] = [], starts: z.infer<typeof Started>[] = [];
+  if (truncated) return { runs, unfinished: starts, count, truncated };
+  // 同一任务的启动记录与最终提交共用任务锁。锁内仅比较目录，不重读运行日志。
+  if (guard) guard.verify = async () => {
+    const latest = await inventory(files, taskId);
+    const same = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every(id => b.has(id));
+    if (latest.truncated || !same(markers, latest.markers) || !same(records, latest.records))
+      throw new AppError("VALIDATION_RUN_REQUIRED", "本次审查后有验证启动或结束，先用 task_check 核对最新结果，不要重复执行。");
+  };
+  // 已归档的运行由完整 JSON 证明，无需再读同名启动标记。按四项一组限制并发和峰值内存。
+  const ids = [...records];
+  for (let i = 0; i < ids.length; i += 4)
+    runs.push(...await Promise.all(ids.slice(i, i + 4).map(id => readValidationRun(files, taskId, id))));
+  for (const id of markers) {
+    if (records.has(id)) continue;
+    const start = Started.parse(JSON.parse(await files.read(`${directory(taskId)}/${id}.running`)));
+    if (start.id !== id || start.task_id !== taskId) throw new Error("验证启动记录与路径不匹配");
+    starts.push(start);
+  }
+  return { runs, unfinished: starts, count, truncated: false };
+}
+
+/** 无权限查询进程时保留保护，只有进程已不存在才能安全重启。 */
+export function runningValidation(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return !hasCode(error, "ESRCH"); }
 }

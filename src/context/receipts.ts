@@ -40,11 +40,19 @@ export class ContextReceipts {
       return { duplicate, generation: receipt.generation };
     } finally { await release(); }
   }
+  /** 仅供门禁核实原先确实交付过的对象，不独立证明有效，也不刷新原始时间。 */
+  async matchesDelivery(project: string, interaction: InteractionContext, contextId: string, turn: string) {
+    const files = await runtimeFiles(this.settings.home), path = await this.path(project, interaction);
+    const receipt = Receipt.parse(JSON.parse(await files.read(path)));
+    const elapsed = Date.now() - receipt.issued_at;
+    return receipt.context_id === contextId && receipt.turn_id === turn && elapsed >= 0 && elapsed <= 86_400_000;
+  }
   async valid(project: string, interaction: InteractionContext) {
     if (!interaction.context_id) return false;
     try {
       const files = await runtimeFiles(this.settings.home), receipt = Receipt.parse(JSON.parse(await files.read(await this.path(project, interaction))));
-      return receipt.context_id === interaction.context_id && Date.now() - receipt.issued_at <= 30 * 60_000;
+      const elapsed = Date.now() - receipt.issued_at;
+      return receipt.context_id === interaction.context_id && elapsed >= 0 && elapsed <= 30 * 60_000;
     } catch { return false; }
   }
 }

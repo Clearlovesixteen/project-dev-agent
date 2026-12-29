@@ -15,6 +15,7 @@ if (!directory || !["baseline", "candidate"].includes(label) ||
 const root = resolve(directory);
 const load = name => import(pathToFileURL(join(root, "dist", name + ".js")).href);
 const home = await mkdtemp(join(tmpdir(), "pda-benchmark-"));
+process.env.PROJECT_DEV_TEST_ISOLATION = "1";
 process.env.CODEX_HOME = home;
 const light = scale === "smoke" ? 2 : 100, heavy = scale === "smoke" ? 2 : 30;
 

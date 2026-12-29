@@ -6,6 +6,7 @@ import { digest } from "../knowledge/document.js";
 import { optional, save } from "../history/store.js";
 import { FileSchema, HASH, MAP_DIR, MapSchema, SavedModelSchema, type MapFile, type ProjectMap, type SavedModel } from "./contracts.js";
 import { IdSchema } from "../domain/common.js";
+import { verifiedJson } from "../storage/validated-json.js";
 
 export { optional, save };
 export async function locked<T>(files: ProjectFiles, action: () => Promise<T>): Promise<T> {
@@ -19,13 +20,19 @@ export async function readMap(files: ProjectFiles) {
   if (map.project !== files.root) throw new AppError("PROJECT_MAP_MISMATCH", "项目结构索引属于另一个工作区");
   return map;
 }
+const chunk = z.array(FileSchema);
+const parseChunk = verifiedJson(4 * 1024 * 1024, raw => chunk.parse(JSON.parse(raw)));
 export async function mapFiles(files: ProjectFiles, snapshot?: ProjectMap): Promise<MapFile[]> {
   const map = snapshot ?? await readMap(files); if (!map) return [];
   const result: MapFile[] = [];
-  for (const id of map.chunks) {
-    const raw = await files.read(`${MAP_DIR}/chunks/${id}.json`, 65_536);
-    if (digest(raw) !== id) throw new AppError("PROJECT_MAP_CORRUPT", "索引分块与其内容哈希不一致");
-    result.push(...z.array(FileSchema).parse(JSON.parse(raw)));
+  // 保留跨模块入口与反向调用方，按固定窗口核对分块，不能只按目标目录裁掉全局复用线索。
+  for (let offset = 0; offset < map.chunks.length; offset += 8) {
+    const batch = await Promise.all(map.chunks.slice(offset, offset + 8).map(async id => {
+      const raw = await files.read(`${MAP_DIR}/chunks/${id}.json`, 65_536);
+      if (digest(raw) !== id) throw new AppError("PROJECT_MAP_CORRUPT", "索引分块与其内容哈希不一致");
+      return parseChunk(files.root, raw);
+    }));
+    for (const group of batch) result.push(...group);
   }
   return result;
 }
@@ -43,10 +50,10 @@ export async function readIndexedModel(files: ProjectFiles, entry: z.infer<typeo
 }
 export async function models(files: ProjectFiles, modelId?: string): Promise<SavedModel[]> {
   const result: SavedModel[] = [];
-  for (const entry of await modelIndex(files)) {
-    if (modelId && entry.id !== modelId) continue;
-    result.push(await readIndexedModel(files, entry));
-  }
+  const entries = (await modelIndex(files)).filter(entry => !modelId || entry.id === modelId);
+  // 只对命中的本地修订并行读，保留原有展示顺序和逐项身份核对。
+  for (let offset = 0; offset < entries.length; offset += 6)
+    result.push(...await Promise.all(entries.slice(offset, offset + 6).map(entry => readIndexedModel(files, entry))));
   return result;
 }
 /** 将完整模型作为不可变文件落盘，再原子更新当前工作树的修订索引。调用方持有目录锁。 */

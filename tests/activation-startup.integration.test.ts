@@ -20,7 +20,7 @@ async function legacyHome(t: test.TestContext) {
   const prior = { schema_version: 1, revision: randomUUID(), mode: "manual", mode_origin: "user",
     diagnostics: { local: false, upload: false, endpoint: null, write_token: null, notice_version: null, enabled_at: null, upload_epoch: null } };
   await writeFile(path, JSON.stringify(prior));
-  return { home, path, prior, env: { PATH: process.env.PATH ?? "", HOME: home, CODEX_HOME: home } };
+  return { home, path, prior, env: { PATH: process.env.PATH ?? "", HOME: home, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home } };
 }
 
 test("真实打包 MCP 加载即迁移旧 manual，不依赖模型或用户先调用设置", async t => {

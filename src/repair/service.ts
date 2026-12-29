@@ -63,8 +63,8 @@ export async function guidedRepair(binding: WorktreeBinding, task: Task, request
       saved = summary(ledger);
       if (ledger.pending || ledger.completed.length >= 2) return saved;
       requireEvidence(state.context_ready && state.context_at && Date.now() - state.context_at <= 30 * 60_000
-        && !state.pending_tools.length && state.last_turn === actor.turn_id,
-      "请先核对本轮实施依据并等待在途写入结束。");
+        && !state.pending_tools.length && state.failed_write_at === undefined && state.last_turn === actor.turn_id,
+      state.failed_write_at !== undefined ? "写入失败后先用完整 task_check 核对当前改动。" : "请先核对本轮实施依据并等待在途写入结束。");
       const source = { revision: request.expected_revision, run_id: request.run_id, scenario_id: request.scenario_id };
       intent = { task_id: task.id, ...source, ...await verifyEvidence(binding, task, source, request, ledger.completed.at(-1)),
         turn: hash(actor.turn_id), issued: Date.now() };
@@ -79,7 +79,7 @@ export async function guidedRepair(binding: WorktreeBinding, task: Task, request
         delete next.repair_probe;
         // 撤下意图不销毁原生在途回执，也不释放未核验的预留，普通写入仍可按原规则继续。
         if (!intent) { delete next.repair_intent; return; }
-        requireEvidence(!next.pending_tools.length && !next.repair_pending, "工具仍在执行，暂停修复。");
+        requireEvidence(!next.pending_tools.length && next.failed_write_at === undefined && !next.repair_pending, "尚有在途或待核对的写入，暂停修复。");
         requireEvidence(!next.repair_intent || next.repair_intent.patch === intent.patch, "已有待执行意图，先撤下再申请。");
         next.repair_intent = intent;
       });

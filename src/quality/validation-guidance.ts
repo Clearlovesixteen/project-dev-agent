@@ -1,3 +1,4 @@
+import { repeatedStaleHint } from "./validation-changes.js";
 import { validationNextStep, type ValidationStaleReason } from "./validation-freshness.js";
 import type { ValidationRun } from "./validation-contracts.js";
 import type { validationReview } from "./validation-review.js";
@@ -5,6 +6,7 @@ import type { validationReview } from "./validation-review.js";
 /** 事后只取运行记录能证明的事实，快照相同但已过期时不倒推任务变更。 */
 export function reviewStaleReason(run: ValidationRun, snapshot: string, exact: boolean): ValidationStaleReason {
   if (!exact) return "check_invalid";
+  if (run.stale_reason) return run.stale_reason;
   if (run.end_snapshot === null) return "unreadable";
   if (run.start_snapshot !== run.end_snapshot || run.end_snapshot !== snapshot) return "snapshot_changed";
   return "unknown";
@@ -37,6 +39,8 @@ export function validationGuidance(review: Review): Recommendation {
   const details = { check_id: target.id, state: target.state, ...(target.run_id ? { run_id: target.run_id } : {}) };
   if (target.state === "plan_stale") return { action: "repair_validation_plan", tool: "task_update", details,
     message: validationNextStep("check_invalid") };
+  if (target.state === "stale" && target.repeat_of) return { action: "inspect_stale_validation",
+    details: { ...details, repeat_of: target.repeat_of, retry_same_input: false }, message: repeatedStaleHint };
   if (target.state === "stale") return { action: "inspect_stale_validation", details,
     message: validationNextStep(target.stale_reason ?? "unknown") };
   return { action: "inspect_validation_result", details, message: target.state === "failed"

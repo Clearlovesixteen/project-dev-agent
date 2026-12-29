@@ -34,6 +34,7 @@ import { connectCodex } from "./codex-install.js";
 import { HistoryService } from "./history/service.js";
 import { UnderstandingService } from "./understanding/service.js";
 import { runValidation } from "./quality/validation-runner.js";
+import { AppError } from "./domain/error.js";
 
 const HELP = `project-dev-agent — Codex 插件 v${VERSION}
 
@@ -274,7 +275,12 @@ async function main(): Promise<void> {
       await bindWorktree(values.project),
       values["task-id"],
       values["check-id"],
-    );
+    ).catch((error: unknown) => {
+      // 重入只回传受控的运行身份，避免宿主把存量检查当成新失败并重复启动。
+      if (!(error instanceof AppError) || error.code !== "VALIDATION_IN_PROGRESS") throw error;
+      return ToolResultSchema.parse({ outcome: "incomplete", code: error.code, data: error.data,
+        diagnostics: [{ code: error.code, message: error.message }] });
+    });
     print(result);
     if (result.outcome !== "ok") process.exitCode = 1;
     return;

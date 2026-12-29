@@ -159,7 +159,7 @@ test("真实打包 MCP 与钩子可在首次提交前完成接入、规划、补
   await new RuntimeSettings(f.home).configure({ apply: true, expected_revision: null, mode: "auto", diagnostics: { upload: false } });
   const client = new Client({ name: "unborn-workflow", version: "1" });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(pluginRoot, "runtime/cli.mjs"), "serve", "--plugin"],
-    env: { ...process.env, CODEX_HOME: f.home }, stderr: "pipe" }));
+    env: { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: f.home }, stderr: "pipe" }));
   t.after(() => client.close());
   const interaction = { session_id: "unborn-packaged", turn_id: "first-turn" };
   const call = async (name: string, values: Record<string, unknown> = {}) => {
@@ -168,7 +168,7 @@ test("真实打包 MCP 与钩子可在首次提交前完成接入、规划、补
     assert.notEqual(value.outcome, "error", JSON.stringify(value)); return value;
   };
   const hook = (tool_name: string, tool_input: unknown) => new Promise<Record<string, any>>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(pluginRoot, "runtime/hooks.mjs")], { env: { ...process.env, CODEX_HOME: f.home }, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [join(pluginRoot, "runtime/hooks.mjs")], { env: { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: f.home }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("首次建库钩子超过预算")); }, 9000);
     child.stdout.on("data", data => { stdout += data; }); child.stderr.on("data", data => { stderr += data; });
@@ -194,7 +194,7 @@ test("真实打包 MCP 与钩子可在首次提交前完成接入、规划、补
   assert.equal(wrongTask.hookSpecificOutput?.permissionDecision, "deny");
   // 经钩子核对后执行实际打包验证入口，保存真实退出码，不用自报 passed 代替。
   const checked = await promisify(execFile)(process.execPath, [join(pluginRoot, "runtime/cli.mjs"), "validation", "run", "--project", f.path,
-    "--task-id", task.id, "--check-id", "project-tests"], { env: { ...process.env, CODEX_HOME: f.home } });
+    "--task-id", task.id, "--check-id", "project-tests"], { env: { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: f.home } });
   assert.equal(JSON.parse(checked.stdout).outcome, "ok", checked.stdout);
   f.git(["add", "."]); f.git(["commit", "-m", "Initial project"]);
   const resumed = await call("task_check", { task_id: task.id, mode: "resume" });

@@ -7,6 +7,7 @@ import { readFile, writeFile, symlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { bindWorktree } from "../src/git/index.js";
 import { TaskService } from "../src/task-service.js";
+import { TaskStore } from "../src/storage/task-store.js";
 import { TaskSchema } from "../src/domain/task.js";
 import { runValidation } from "../src/quality/validation-runner.js";
 import { inspectValidationFinish } from "../src/quality/validation-freshness.js";
@@ -75,7 +76,9 @@ test("检查期间代码变化，即使进程退出0也不能绑定旧快照",as
   assert.equal(result.data.stale_stage, "snapshot");
   assert.match(result.data.next_step!, /稳定后.*一次/);
   const saved = JSON.parse(await readFile(result.data.log_reference, "utf8"));
-  assert.equal(saved.stale_reason, undefined);
+  assert.equal(saved.stale_reason, "snapshot_changed");
+  assert.equal(saved.stale_stage, "snapshot");
+  assert.deepEqual(saved.observed_reasons, ["snapshot_changed"]);
   assert.equal(saved.next_step, undefined);
   assert.equal(((await service.check({})).data as any).quality.execution.checks[0].state,"stale");
 });
@@ -230,7 +233,7 @@ test("task_update 不能引用不存在或失败的运行记录冒充通过",asy
   assert.equal((await service.update({...input,validations:input.validations.map(item=>({...item,run_id:run.data.id}))})).code,"VALIDATION_RUN_INVALID");
 });
 
-test("并发检查不能用较快的成功掩盖仍在运行或最后失败的检查，死亡旧记录可恢复", async t => {
+test("同一检查仍在运行时不重复启动，不掩盖最终失败；死亡旧记录可恢复", async t => {
   const code = "const fs=require('fs'); const marker='.project-dev/local/concurrent-first'; if(!fs.existsSync(marker)){fs.writeFileSync(marker,'started'); const timer=setInterval(()=>{if(fs.existsSync(marker+'-release')){clearInterval(timer);process.exit(7);}},20);} else process.exit(0);";
   const {fixture,binding,service,task}=await setup(t,code);
   const first=runValidation(binding,task.id,"syntax");
@@ -238,11 +241,10 @@ test("并发检查不能用较快的成功掩盖仍在运行或最后失败的�
   for(let attempt=0;;attempt++){
     try { await readFile(marker);break; } catch { if(attempt>=200) throw new Error("首个检查未启动"); await new Promise(resolve=>setTimeout(resolve,20)); }
   }
-  const second=await runValidation(binding,task.id,"syntax");assert.equal(second.data.state,"passed");
-  assert.equal(second.data.unfinished_at_start, true);
-  assert.match(second.data.overlap_hint!, /未结记录/);
-  assert.equal(second.data.stale_reason, undefined);
-  assert.equal(JSON.parse(await readFile(second.data.log_reference, "utf8")).unfinished_at_start, undefined);
+  // 再次申请只返回已存在的运行身份，绝不能签发第二份“成功”结果。
+  await assert.rejects(runValidation(binding,task.id,"syntax"), {
+    code: "VALIDATION_IN_PROGRESS", message: /本检查已在运行/,
+  });
   const pendingReview = (await service.check({})).data as any;
   assert.equal(pendingReview.quality.execution.checks[0].state,"unfinished");
   assert.ok(pendingReview.recovery_actions.some((item:any) => item.action === "inspect_running_validation" && item.details.check_id === "syntax"));
@@ -255,7 +257,11 @@ test("并发检查不能用较快的成功掩盖仍在运行或最后失败的�
   const interrupted = (await service.check({})).data as any;
   assert.equal(interrupted.quality.execution.checks[0].state,"unfinished");
   assert.ok(interrupted.recovery_actions.some((item:any) => item.action === "recover_interrupted_validation" && item.details.check_id === "syntax"));
-  assert.equal((await runValidation(binding,task.id,"syntax")).data.state,"passed");
+  const retry = await runValidation(binding,task.id,"syntax");
+  assert.equal(retry.data.state,"passed");
+  assert.equal(retry.data.unfinished_at_start, true);
+  assert.match(retry.data.overlap_hint!, /未结记录/);
+  assert.equal(JSON.parse(await readFile(retry.data.log_reference, "utf8")).unfinished_at_start, undefined);
   assert.equal(((await service.check({})).data as any).quality.execution.state,"checked");
 });
 
@@ -267,4 +273,24 @@ test("契约内大量需转义参数和输出仍能读取真实结果", async t 
   const result=await runValidation(binding,task.id,"syntax");assert.equal(result.data.state,"passed");
   assert.ok((await readFile(result.data.log_reference)).length>256000);
   assert.equal(((await service.check({})).data as any).quality.execution.state,"checked");
+});
+
+test("最后一次验收与关闭落盘之间发生新的失败，不能再按旧成功记录关闭", async t => {
+  const { fixture, binding, service, task } = await setup(t,
+    "if (require('fs').existsSync('.project-dev/local/fail-now')) process.exit(1)");
+  assert.equal((await runValidation(binding, task.id, "syntax")).data.state, "passed");
+  const update = TaskStore.prototype.update;
+  let injected = false;
+  t.mock.method(TaskStore.prototype, "update", async function(this: TaskStore, ...args: Parameters<typeof update>) {
+    if (!injected) {
+      injected = true;
+      // 任务修订和工作区代码不变，仅多出另一轮真实验证。
+      await writeFile(join(fixture.path, ".project-dev/local/fail-now"), "x");
+      assert.equal((await runValidation(binding, task.id, "syntax")).data.state, "failed");
+    }
+    return update.apply(this,args);
+  });
+  assert.equal((await close(service, task)).code, "VALIDATION_RUN_REQUIRED");
+  assert.equal(injected, true);
+  assert.equal((await new TaskStore(fixture.path).load(task.id)).phase, "active");
 });

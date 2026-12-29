@@ -19,8 +19,8 @@ function addPath(paths: Set<string>, candidate: string | undefined): void {
   paths.add(candidate);
 }
 
-/** Effective changes from the starting commit to the current worktree, plus untracked files. */
-export async function changedPaths(binding: WorktreeBinding, baselineHead: string | null, recovery?: MergeRecovery): Promise<string[]> {
+/** 合并基线到当前工作树的实际差异及未跟踪文件，冲突恢复继续使用独立检查。 */
+export async function changedPaths(binding: WorktreeBinding, baselineHead: string | null, recovery?: MergeRecovery, additions?: Set<string>): Promise<string[]> {
   if (baselineHead !== null) assertObjectId(baselineHead);
   const unmerged = await readGit(binding.root, ["ls-files", "--unmerged", "-z"]);
   if (unmerged.stdout.length !== 0 && !recovery) {
@@ -32,12 +32,13 @@ export async function changedPaths(binding: WorktreeBinding, baselineHead: strin
   if (baselineHead === null) {
     const paths = new Set<string>();
     const listed = await readGit(binding.root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
-    for (const path of nulFields(listed.stdout)) addPath(paths, path);
+    for (const path of nulFields(listed.stdout)) { addPath(paths, path); additions?.add(path); }
     return [...paths].sort();
   }
-  const diff = await readGit(binding.root, [
-    "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames",
-    baselineHead, "--",
+  // 通过冲突检查后，两类文件清单可并行读取。快照生成前后仍必须对照完整清单。
+  const [diff, untracked] = await Promise.all([
+    readGit(binding.root, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", baselineHead, "--"]),
+    readGit(binding.root, ["ls-files", "--others", "--exclude-standard", "-z"]),
   ]);
   const fields = nulFields(diff.stdout);
   const paths = new Set<string>();
@@ -47,9 +48,12 @@ export async function changedPaths(binding: WorktreeBinding, baselineHead: strin
       throw new AppError("GIT_OUTPUT_INVALID", "Git 返回的文件变更状态记录无效");
     }
     addPath(paths, fields[index++]);
-    if (status.startsWith("R") || status.startsWith("C")) addPath(paths, fields[index++]);
+    // 新增、复制和重命名的目标均不在原基线。仅验证要求定位改动时才保留此信息。
+    if (status.startsWith("R") || status.startsWith("C")) {
+      addPath(paths, fields[index++]);
+      additions?.add(fields[index - 1]!);
+    } else if (status === "A") additions?.add(fields[index - 1]!);
   }
-  const untracked = await readGit(binding.root, ["ls-files", "--others", "--exclude-standard", "-z"]);
-  for (const path of nulFields(untracked.stdout)) addPath(paths, path);
+  for (const path of nulFields(untracked.stdout)) { addPath(paths, path); additions?.add(path); }
   return [...paths].sort();
 }

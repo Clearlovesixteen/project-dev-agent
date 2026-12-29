@@ -94,24 +94,22 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
         }
       } catch (error) {
         if (!await unchanged()) return { state: "configuration_changed", sent };
-        {
-          failures = Math.min(10, failures + 1);
-          const reason: UploadFailureReason = error instanceof DiagnosticHttpError && error.status >= 400 && error.status <= 599
+        failures = Math.min(10, failures + 1);
+        const reason: UploadFailureReason = error instanceof DiagnosticHttpError && error.status >= 400 && error.status <= 599
             ? (UploadFailureReason.safeParse(`UPLOAD_HTTP_${error.status}`).data ?? "UPLOAD_NETWORK_OR_RESPONSE")
             : error instanceof DiagnosticTimeoutError ? error.code
             : error instanceof Error && error.name === "AbortError" ? "UPLOAD_TIMEOUT_RESPONSE"
             : error instanceof Error && ["UPLOAD_ACK_MISMATCH", "UPLOAD_RESPONSE_LIMIT", "UPLOAD_RESPONSE_INVALID", "UPLOAD_PROXY_INVALID"].includes(error.message)
             ? error.message as UploadFailureReason : "UPLOAD_NETWORK_OR_RESPONSE";
-          await save({ epoch: diagnostics.upload_epoch, positions, failures,
-            next_attempt: Date.now() + Math.max(error instanceof DiagnosticHttpError ? error.retryAfterMs : 0, Math.min(3_600_000, 30_000 * 2 ** (failures - 1))),
-            last_error: reason, last_failed_at: new Date().toISOString() });
-        }
+        await save({ epoch: diagnostics.upload_epoch, positions, failures,
+          next_attempt: Date.now() + Math.max(error instanceof DiagnosticHttpError ? error.retryAfterMs : 0, Math.min(3_600_000, 30_000 * 2 ** (failures - 1))),
+          last_error: reason, last_failed_at: new Date().toISOString() });
         const writer = new DiagnosticWriter(settings.home, configuration);
         if (error instanceof DiagnosticTimeoutError || error instanceof Error && error.name === "AbortError") {
           const reason = error instanceof DiagnosticTimeoutError ? error.code : "UPLOAD_TIMEOUT";
           await recordTimeout(writer, reason, performance.now() - started, queue.pages.slice(pageIndex), queue.pending, failures);
         } else {
-          await writer.record("telemetry.gap", { outcome: "degraded", reason: error instanceof DiagnosticHttpError ? `UPLOAD_HTTP_${error.status}` : "UPLOAD_NETWORK_OR_RESPONSE" });
+          await writer.record("telemetry.gap", { outcome: "degraded", reason: error instanceof DiagnosticHttpError && error.status >= 400 && error.status <= 599 ? `UPLOAD_HTTP_${error.status}` : reason });
         }
         return { state: "unavailable", sent };
       } finally { clearTimeout(timer); }
@@ -124,7 +122,7 @@ export async function uploadDiagnostics(home?: string, timeoutMs = 4000, configu
     await save({ epoch: diagnostics.upload_epoch, failures: 0, next_attempt: 0,
       positions: queue.positions, last_error: null, last_failed_at: null });
     if (rejected || queue.invalid || omitted) await bestEffort(() => new DiagnosticWriter(settings.home, configuration).record("telemetry.gap", {
-      outcome: "degraded", reason: omitted ? "UPLOAD_V1_CONTEXT_OMITTED" : "UPLOAD_EVENTS_REJECTED",
+      outcome: "degraded", reason: omitted ? (legacyOnly ? "UPLOAD_V1_CONTEXT_OMITTED" : "UPLOAD_V2_DETAIL_OMITTED") : "UPLOAD_EVENTS_REJECTED",
       attributes: { selected_count: rejected + queue.invalid, candidate_count: omitted, transport: "cli" } }), 50);
     return { state: queue.pending ? "pending" : rejected || queue.invalid || omitted ? "partial" : "ok", sent, invalid: queue.invalid, rejected, omitted, truncated: queue.truncated };
   } catch {

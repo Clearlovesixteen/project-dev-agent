@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 /** 使用宿主实际解析的插件配置连接 MCP，不能用手工拼出的正确路径代替安装验收。 */
 export async function verifyNativeMcp(codex, home, cwd, expectedVersion) {
   const host = spawn(codex, ["--no-daemon", "app-server", "--stdio"], {
-    cwd, env: { ...process.env, CODEX_HOME: home }, stdio: ["pipe", "pipe", "pipe"],
+    cwd, env: { ...process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home }, stdio: ["pipe", "pipe", "pipe"],
   });
   const pending = new Map(); let sequence = 0;
   // 宿主还会诊断其他本地插件；不把无关日志、配置或用户材料输出到验证结果。

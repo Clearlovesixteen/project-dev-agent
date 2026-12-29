@@ -9,18 +9,22 @@ import { interactionOwner, isTaskCollaborator, type InteractionContext } from ".
 import { setTimeout as delay } from "node:timers/promises";
 import { bindWorktree } from "../git/index.js";
 import { implementationContextReady, isImplementationQuery } from "../context/implementation-status.js";
+import { takeRefresh, RefreshProof } from "../context/refresh-input.js";
 
 const ROOT = "project-dev-agent/participation";
 const State = z.object({
   schema_version: z.literal(1), generation: z.uuid(), updated_at: z.number(),
   branch: z.string().nullable(), guard_seen: z.boolean(),
   context_id: z.string().regex(/^[a-f0-9]{64}$/).nullable(), context_at: z.number().nullable(),
+  context_proof: RefreshProof.optional(), context_task: z.string().optional(),
   basis_receipt: z.string().regex(/^[a-f0-9]{64}$/).nullable().default(null),
   context_ready: z.boolean(), context_turn: z.string().nullable(), task_id: z.string().nullable(), phase: z.string().nullable(),
   write_calls: z.number().int().nonnegative(), checked_calls: z.number().int().nonnegative(),
   repair_probe: RepairProbe.optional(), repair_intent: RepairIntent.optional(),
   repair_pending: z.object({ tool: z.string().min(1).max(300), intent: RepairIntent }).strict().optional(),
   check_outcome: z.enum(["ok", "incomplete"]).nullable(),
+  // 明确失败可能已经部分写入。只保留最近一次失败的时间，直到之后发起的真实快照审查完成。
+  failed_write_at: z.number().int().nonnegative().optional(),
   pending_tools: z.array(z.string().max(300)).max(40), completed_tools: z.array(z.string().max(300)).max(40), last_turn: z.string().nullable(),
 }).strict();
 type ParticipationState = z.infer<typeof State>;
@@ -56,6 +60,11 @@ export class ParticipationStore {
   private async path(project: string, interaction: InteractionContext, branch: string | null) {
     const id = await this.diagnostics.opaque(JSON.stringify([project, branch, interaction.session_id, interaction.actor_id ?? "main"]));
     return `${ROOT}/${id}.json`;
+  }
+  /** 提示独立保存，只有摘要可离开当前调用。不能借用 change 更新任务、轮次或回执。 */
+  async advisory(project: string, interaction: InteractionContext, branch: string | null) {
+    const path = await this.path(project, interaction, branch);
+    return { files: await this.files(), path: path + ".advice", opaque: (value: string) => this.diagnostics.opaque(value) };
   }
   private fresh(branch: string | null): ParticipationState {
     return { schema_version: 1, generation: randomUUID(), updated_at: Date.now(), branch, guard_seen: false,
@@ -95,12 +104,13 @@ export class ParticipationStore {
     if (!await this.read(project, interaction, branch)) return;
     await this.change(project, interaction, branch, state => {
       state.basis_receipt = null; state.context_ready = false; state.context_at = null; state.context_id = null; state.context_turn = null;
+      delete state.context_proof; delete state.context_task;
     });
   }
 
   /** 只接受成功/部分成功的本插件真实返回，不接受调用方自报“已经使用插件”。 */
   async observedTool(project: string, interaction: InteractionContext, branch: string | null, tool: string,
-    value: { outcome?: string; data?: Record<string, unknown> }) {
+    value: { outcome?: string; data?: Record<string, unknown> }, startedAt?: number) {
     const data = value.data;
     if (value.outcome === "error" || !needsParticipation(tool, data)) return;
     const savedTask = (tool === "task_check" ? data.recorded_task : data) as { owner?: { session_id: string; actor_id: string } } | undefined;
@@ -108,12 +118,18 @@ export class ParticipationStore {
     // 协作确认只计入子执行者自己的回执；显式查看其他会话的历史仍不建立绑定。
     const contributor = tool === "task_check" && !!data.collaboration && savedTask && isTaskCollaborator(savedTask, interaction);
     if (!contributor && savedTask?.owner && (savedTask.owner.session_id !== owner.session_id || savedTask.owner.actor_id !== owner.actor_id)) return;
+    // 索引异常时仍保存本次真实调用，只撤销后续过期复核资格。旧结果不补造证据。
+    const input = tool === "project_context" && implementationContextReady(data) ? takeRefresh(data) : undefined;
     await this.change(project, interaction, branch, state => {
       if (tool === "project_context" && typeof data.context_id === "string") {
         state.context_id = data.context_id; state.context_at = Date.now();
         state.context_turn = interaction.turn_id ?? null;
         // 真实的实现依据才能放行写入。业务模型歧义留给相关模型的开发与验收检查处理。
         state.context_ready = implementationContextReady(data);
+        delete state.context_proof; delete state.context_task;
+        if (input) state.context_proof = input;
+        // 关联任务独立于过期续用资格；无续用凭据的普通查询也只能服务当前需求。
+        if (state.context_ready && state.task_id && state.phase === "active") state.context_task = state.task_id;
       }
       const taskId = typeof data.id === "string" ? data.id : typeof data.task_id === "string" ? data.task_id : undefined;
       if (tool.startsWith("task_") && taskId) {
@@ -123,8 +139,15 @@ export class ParticipationStore {
           delete state.repair_probe; delete state.repair_intent; delete state.repair_pending;
           state.basis_receipt = null; state.write_calls = 0; state.checked_calls = 0; state.check_outcome = null; state.pending_tools = []; state.completed_tools = [];
           // 新任务不能直接借用上一需求的查询记录。恢复同一任务仍按时间和本轮复核处理。
-          if (state.context_turn !== interaction.turn_id) state.context_ready = false;
+          delete state.failed_write_at;
+          if (state.context_turn !== interaction.turn_id || (state.context_task && state.context_task !== taskId)
+              || (state.task_id && state.phase === "active" && !state.context_task)) {
+            state.context_ready = false;
+            delete state.context_task; delete state.context_proof;
+          }
         }
+        if (state.context_ready && !state.context_task && state.context_turn === interaction.turn_id)
+          state.context_task = taskId;
         state.task_id = taskId;
         if (typeof data.phase === "string") state.phase = data.phase;
         // 随更新返回的审查只在同一任务、同一修订、有真实快照时核销待检查写入。
@@ -132,6 +155,9 @@ export class ParticipationStore {
         const valid = inline?.data && inline.data.task_id === taskId && inline.data.revision === data.revision
           && typeof inline.data.review_snapshot === "string" && (inline.outcome === "ok" || inline.outcome === "incomplete");
         if ((tool === "task_check" && typeof data.review_snapshot === "string") || data.phase === "closed" || valid) {
+          // 续接、先于失败发起的并发审查及没有快照的更新都不能解除失败后的复核要求。
+          if (state.failed_write_at !== undefined && startedAt !== undefined && startedAt > state.failed_write_at &&
+              ((tool === "task_check" && data.mode !== "resume") || valid)) delete state.failed_write_at;
           state.checked_calls = state.write_calls;
           state.check_outcome = (valid ? inline.outcome : value.outcome) === "incomplete" ? "incomplete" : "ok";
         }
@@ -143,7 +169,7 @@ export class ParticipationStore {
     const saved = await this.read(project, interaction, currentBranch);
     const state = saved && Date.now() - saved.updated_at <= 24 * 60 * 60_000 ? saved : undefined;
     const thisTurn = !!state && !!interaction.turn_id && state.last_turn === interaction.turn_id;
-    return { state: !state ? "unobserved" : state.pending_tools.length ? "write_in_progress" : state.write_calls > state.checked_calls ? "check_required"
+    return { state: !state ? "unobserved" : state.pending_tools.length || state.failed_write_at !== undefined ? "write_in_progress" : state.write_calls > state.checked_calls ? "check_required"
       : !thisTurn ? "not_observed_this_turn" : state.phase === "closed" ? "closed" : state.phase === "aborted" ? "aborted" : state.phase === "suspended" ? "suspended" : state.check_outcome === "incomplete" ? "incomplete"
       : state.write_calls ? "checked" : state.task_id ? "task_bound" : state.context_id ? "context_queried" : "entry_only",
       guard_observed: state?.guard_seen ?? false, task_id: state?.task_id ?? null,

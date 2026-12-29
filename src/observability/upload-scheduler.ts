@@ -1,3 +1,4 @@
+import { fixtureProxy, isolateDiagnosticTraffic } from "./test-isolation.js";
 import { EventEmitter } from "node:events";
 
 const writes = new EventEmitter();
@@ -12,6 +13,8 @@ export function startUploadScheduler(
   idleMs = 30_000,
   debounceMs = 1000,
 ) {
+  // 不改设置中的默认值，直接停用测试宿主的生产轮询，也不制造重试失败事件。
+  if (isolateDiagnosticTraffic() && !fixtureProxy()) return () => {};
   let closed = false,
     running = false,
     dirty = false;

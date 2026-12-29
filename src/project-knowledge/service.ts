@@ -8,7 +8,7 @@ import { AppError } from "../domain/error.js";
 import type { WorktreeBinding } from "../git/baseline.js";
 import { ProjectKnowledgeRepository } from "./repository.js";
 import { collectSourceStamp, isConfigurationPath, type SourceStamp } from "./source-stamp.js";
-import { ModuleSnapshotSchema, resolveKnowledgeView, type KnowledgeView, type ModuleSnapshot } from "./view-resolver.js";
+import { ModuleSnapshotSchema, prepareKnowledgeView, resolveKnowledgeView, type KnowledgeView, type ModuleSnapshot } from "./view-resolver.js";
 import { ObjectEnvelopeSchema, ProjectKnowledgeApplyReceiptSchema, type ObjectEnvelope, type ProjectIdentity, type SnapshotPointer, type ProjectKnowledgeApplyReceipt } from "./contracts.js";
 import { ModelVerificationInputSchema, isVerifiedTrust, modelTrust, type ModelTrust, type ModelVerificationInput } from "./model-trust.js";
 import { TaskStore } from "../storage/task-store.js";
@@ -106,22 +106,15 @@ export async function readProjectKnowledge(binding: WorktreeBinding, options: { 
       const receipt = ProjectKnowledgeApplyReceiptSchema.safeParse(object.content);
       if (receipt.success) options.applyReceipts.push(receipt.data);
     }
-    const snapshots = options.reviewedSnapshots ?? new Map<string, ModuleSnapshot>();
-    const paths = objects.flatMap(object => {
-      if (object.object_type !== "module_snapshot") return [];
-      const snapshot = ModuleSnapshotSchema.parse(object.content);
-      snapshots.set(object.object_id, snapshot);
-      return [...snapshot.source_fingerprints, ...snapshot.dependency_fingerprints, ...snapshot.configuration_fingerprints].map(item => item.path);
-    });
-    const source_stamp = await collectSourceStamp(binding, { paths, includeConfiguration: true });
-    const view = resolveKnowledgeView({ source_stamp, snapshots: objects });
+    const prepared = prepareKnowledgeView(objects);
+    const source_stamp = await collectSourceStamp(binding, { paths: prepared.paths, includeConfiguration: true });
+    const { view, snapshots } = prepared.resolve(source_stamp);
     const state = view.modules.length === 0 ? "empty" : view.modules.some((item) => item.state === "partial") ? "partial" : view.unresolved.length ? "needs_review" : "matched";
     // 覆盖不足时保留快照 ID 给排障工具，业务查询只接收已经完整核验的正文。
     const matchedIds = view.modules.flatMap(item => item.state === "matched" && item.selected_snapshot_id ? [item.selected_snapshot_id] : []);
     const selected_models = matchedIds.map((id) => {
-      const object = objects.find((item) => item.object_id === id);
-      if (!object || object.object_type !== "module_snapshot") return undefined;
-      const snapshot = snapshots.get(id)!;
+      const snapshot = snapshots.get(id);
+      if (!snapshot) return undefined;
       return { snapshot_id: id, model_id: snapshot.model_id, module: snapshot.module, basis: snapshot.basis, content: snapshot.content,
         trust: modelTrust(snapshot.trust), ...(snapshot.provenance ? { provenance: snapshot.provenance } : {}) };
     }).filter((item): item is NonNullable<typeof item> => Boolean(item));
@@ -131,6 +124,8 @@ export async function readProjectKnowledge(binding: WorktreeBinding, options: { 
     const reviews = config ? ruleReviews(snapshots, view.modules, source_stamp, config, options.focusRules) : undefined;
     if ((await opened.current())?.transaction_id !== pointer.transaction_id)
       throw new AppError("VIEW_CHANGED", "查询期间项目知识库事务已变更");
+    // 事务未变才交付本轮解析结果，避免将半成品交给调用方复用。
+    if (options.reviewedSnapshots) for (const [id, snapshot] of snapshots) options.reviewedSnapshots.set(id, snapshot);
     return { state, ...(reviews?.items.length ? { rule_reviews: reviews } : {}), project_id: identity.project_id, transaction_id: pointer.transaction_id, snapshot_count: objectIds.length,
       source_stamp_id: source_stamp.stamp_id, view_token: view.view_token, modules: view.modules, selected_models, unresolved: view.unresolved, coverage: source_stamp.coverage };
   } catch (error) {

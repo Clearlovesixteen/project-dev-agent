@@ -18,6 +18,14 @@ export type UploadDestination = {
   legacyOnly: boolean;
 };
 
+/** 较旧的 v2 Worker 会逐条拒绝新白名单。只撤去本版明确增加的上下文字段。 */
+function priorDetail(event: TelemetryEvent) {
+  if (!event.context) return;
+  const { timings_ms, stale_reason, stale_stage, guard_progress, context_refresh, check_mode, input_group, ...context } = event.context;
+  if ([timings_ms, stale_reason, stale_stage, guard_progress, context_refresh, check_mode, input_group].every(value => value === undefined)) return;
+  return { ...event, context };
+}
+
 /** 每个子批独立验证确认，拒收位置映射回原页。失败时由上层保留整页游标，服务端按事件 ID 去重。 */
 export async function sendPage(
   sender: DiagnosticTransport,
@@ -48,11 +56,17 @@ export async function sendPage(
         });
         if (!("schema_version" in ack)) throw new Error("UPLOAD_ACK_MISMATCH");
         assertAcknowledgementV2(ack, batch_id, events.length);
-        return {
-          accepted: ack.accepted_indexes.length,
-          omitted: 0,
-          rejected: ack.rejected.map((r) => ({ ...r, index: offset + r.index })),
-        };
+        const retry: TelemetryEvent[] = [], original: number[] = [], rejected: PageResult["rejected"] = [];
+        for (const item of ack.rejected) {
+          const prior = item.reason === "EVENT_SCHEMA" ? priorDetail(events[item.index]!) : undefined;
+          if (prior) { retry.push(prior); original.push(offset + item.index); }
+          else rejected.push({ ...item, index: offset + item.index });
+        }
+        if (!retry.length) return { accepted: ack.accepted_indexes.length, omitted: 0, rejected };
+        // 保留拒绝项的事件 ID；降级后不再含新增字段，二次拒绝只记回执，不产生递归重试。
+        const second = await sendPage(sender, destination, retry);
+        for (const item of second.rejected) rejected.push({ ...item, index: original[item.index]! });
+        return { accepted: ack.accepted_indexes.length + second.accepted, omitted: second.accepted, rejected };
       } catch (error) {
         if (!(error instanceof DiagnosticHttpError) || ![404, 405].includes(error.status)) throw error;
         destination.legacyOnly = true;

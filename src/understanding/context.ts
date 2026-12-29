@@ -1,3 +1,4 @@
+import { timed } from "../observability/timings.js";
 import { implementationContext } from "../quality/implementation-context.js";
 import { ProjectFiles } from "../storage/project-files.js";
 import { digest } from "../knowledge/document.js";
@@ -42,7 +43,7 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
   const paths = request.paths.filter((path) => !excluded(path, config));
   if (request.paths.length && !paths.length) return { state: "paths_excluded", files: [], models: [], modules: [],
     ...(navigation ? { feature_map_v1: navigation.missingFeature("paths_excluded") } : {}) };
-  const entries = (await mapFiles(files, map)).filter((entry) => !excluded(entry.path, config));
+  const entries = (await timed("index", () => mapFiles(files, map))).filter((entry) => !excluded(entry.path, config));
   if (request.code_locations) {
     const stale = await readWorktreeHead(files.root) !== map.head || await mapConfigHash(files, config) !== map.config_hash;
     const locations = stale ? [] : await codeLocations(files, config, entries, request.code_locations);
@@ -51,7 +52,11 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
       limitation: "仅在当前结构快照内追踪显式导入和重导出。动态引用、通配重导出、歧义及未索引内容保留待核对。" };
   }
   const terms = [...new Intl.Segmenter("zh", { granularity: "word" }).segment(request.query.toLowerCase())].filter((term) => term.isWordLike).map((term) => term.segment).slice(0, 50);
-  const score = (text: string) => terms.filter((term) => text.toLowerCase().includes(term)).length;
+  // 同一个模型的正文只转小写一次，评分口径与原检索一致。
+  const score = (text: string) => {
+    const normalized = text.toLowerCase();
+    return terms.filter(term => normalized.includes(term)).length;
+  };
   const ranking = queryRanking(request.query, map);
   const matched = entries.filter((entry) => (!paths.length || paths.some((path) => intersects(path, entry.path))) && (!request.modules.length || request.modules.includes(entry.module)))
     .map((entry) => ({ entry, score: ranking.rank(entry, request.query).score }))
@@ -79,13 +84,23 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
     }
     return actual.sha256 === expected ? "current" : actual.sha256 ? "changed" : actual.state;
   };
-  const fileResults = []; let fileBytes = 0;
-  for (const { entry, relation } of request.model_id ? [] : selected) {
-    const result = { ...entry, relation, source_state: await check(entry.path, entry.sha256),
-      imports: entry.imports.slice(0, 12), imports_truncated: entry.imports_truncated || entry.imports.length > 12 };
-    const bytes = Buffer.byteLength(JSON.stringify(result)); if (fileBytes + bytes > 40_000) break;
-    fileResults.push(result); fileBytes += bytes;
-  }
+  // 用有界并行读取消除逐文件等待；仍按相关性顺序应用原有响应预算。
+  const fileResults = await timed("sources", async () => {
+    const results = [];
+    let bytes = 0;
+    if (!request.model_id) for (let offset = 0; offset < selected.length; offset += 6) {
+      const group = await Promise.all(selected.slice(offset, offset + 6).map(async ({entry, relation}) => ({
+        ...entry, relation, source_state: await check(entry.path, entry.sha256),
+        imports: entry.imports.slice(0, 12), imports_truncated: entry.imports_truncated || entry.imports.length > 12,
+      })));
+      for (const result of group) {
+        bytes += Buffer.byteLength(JSON.stringify(result));
+        if (bytes > 40_000) return results;
+        results.push(result);
+      }
+    }
+    return results;
+  });
   const worktree = await readWorktreeModels(files, knowledge, request.model_id);
   const eligibleModels = worktree.models.filter(model => modelVisible(model, config));
   const reviewCandidates = worktree.reviewCandidates.filter(model => {
@@ -193,7 +208,7 @@ export async function projectContext(files: ProjectFiles, input: unknown, knowle
     modelResults.push(item); modelBytes += 1 + Buffer.byteLength(JSON.stringify(item));
   }
   const modules = moduleSummary(entries);
-  const implementation = await implementationContext(files, entries, config, paths, request.query, ranking);
+  const implementation = await timed("candidates", () => implementationContext(files, entries, config, paths, request.query, ranking));
   if (projection) {
     projection.addRepository(implementation);
     if (!eligibleModels.length) projection.gap("no_verified_business_model");

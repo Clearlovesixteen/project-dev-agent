@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
+import { countHour } from "./hourly-metrics.js";
 import type { ProjectFiles } from "../storage/project-files.js";
 import type { TelemetryEvent } from "./contracts.js";
 
@@ -33,9 +34,14 @@ async function appendLines(files: ProjectFiles, name: string, lines: string[], l
 /** 普通流满后只保存开发失败、拒绝和降级。限额标记每个日期写一次，旧满文件原样保留。 */
 export async function appendDailyEvents(files: ProjectFiles, date: string, entries: EventLine[], marker: () => string) {
   const count = await appendLines(files, `${date}.jsonl`, entries.map(entry => entry.line), MAX_LOG_BYTES - RESERVE_BYTES);
-  if (count === entries.length) return true;
+  const kept = new Set(entries.slice(0, count));
   const priority = entries.slice(count).filter(({ event }) => event.outcome === "error" || event.context?.decision === "deny"
     || event.outcome === "degraded" || event.outcome === "incomplete" && ["tool.finished", "validation.finished"].includes(event.event_name));
-  const extra = await appendLines(files, `${date}.priority.jsonl`, priority.map(entry => entry.line), RESERVE_BYTES, marker);
-  return count + extra > 0;
+  if (count < entries.length) {
+    const extra = await appendLines(files, `${date}.priority.jsonl`, priority.map(entry => entry.line), RESERVE_BYTES, marker);
+    for (const entry of priority.slice(0, extra)) kept.add(entry);
+  }
+  // 汇总的故障不改变已成功写入的业务明细，也不阻塞调用方。
+  await countHour(files, entries, kept).catch(() => {});
+  return kept.size > 0;
 }

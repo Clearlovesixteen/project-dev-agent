@@ -48,7 +48,7 @@ test("standalone plugin runs without source or node_modules and preserves task/c
   // 隔离 HOME 仍会采用公开上报默认值。独立包回归须在启动前明确关闭上传，防止合成错误进入生产诊断。
   await new RuntimeSettings(home).configure({ apply: true, expected_revision: null, diagnostics: { upload: false } });
   const installed = join(fixture.root, "plugin v1"); await cp(previousPackage, installed, { recursive: true });
-  const env = { PATH: process.env.PATH ?? "", HOME: home, CODEX_HOME: home };
+  const env = { PATH: process.env.PATH ?? "", HOME: home, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home };
   const previousManifest = JSON.parse(await readFile(join(installed, ".codex-plugin/plugin.json"), "utf8")) as { version: string };
   const doctor = JSON.parse((await execute(process.execPath, [join(installed, "runtime/cli.mjs"), "doctor"], { cwd: home, env })).stdout);
   assert.equal(doctor.version, previousManifest.version);

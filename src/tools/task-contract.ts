@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import type { ToolResult } from "../domain/result.js";
 import { domainGuidance } from "./task-guidance.js";
-import { fieldIssueMessage, independentPlanIssues, inputFieldIssues } from "./task-input-diagnostics.js";
+import { fieldIssueMessage, independentPlanIssues, inputExamples, inputFieldIssues } from "./task-input-diagnostics.js";
 import { guidanceEnabled } from "../runtime/guidance-release.js";
 import { Interaction } from "../workflow/interaction.js";
 import { VERSION } from "../version.js";
@@ -104,11 +104,15 @@ export class TaskInputFailures {
     const issues = compact ? wireReferenceIssues(error, input) : [];
     // 完整与紧凑回执都要在首行指出可修正的字段；结构化详情仅供紧凑视图使用。
     const fieldIssues = inputFieldIssues(error, input, schema);
-    const planIssues = compact ? independentPlanIssues(input) : [];
+    const planIssues = independentPlanIssues(input);
     const contract = compact ? this.contractReference(name, input, hint) : undefined;
     const instruction = contract?.contract_state === "reference" ? "按本会话已取得的契约修正所列字段。" : hint;
-    return { outcome: "error", code, data: { fields, retry_same_input: false, ...(!compact ? { field_issues: fieldIssues } : {}), ...(compact ? { guidance_v1: { action: "repair_input", tool: name, ...contract,
-      fields, field_issues: fieldIssues, retry_same_input: false, ...(planIssues.length ? { plan_issues: planIssues } : {}),
+    // 紧凑与完整模式均返回本次真实问题，契约已送达时只省略静态示例。
+    const details = { field_issues: fieldIssues, ...(planIssues.length ? { plan_issues: planIssues } : {}),
+      ...(contract?.contract_state !== "reference" ? inputExamples(fieldIssues, error.issues.length)
+        : error.issues.length > fieldIssues.length ? { omitted_issues: error.issues.length - fieldIssues.length } : {}) };
+    return { outcome: "error", code, data: { fields, retry_same_input: false, ...(!compact ? details : {}), ...(compact ? { guidance_v1: { action: "repair_input", tool: name, ...contract,
+      fields, ...details, retry_same_input: false,
       ...(issues.length ? { reference_issues: issues } : {}) } } : {}) }, diagnostics: [{ code,
       message: (duplicate ? "重复的无效请求已停止。 " : "") + fieldIssueMessage(fieldIssues[0]) + instruction + " 仅在修正参数后重新提交。" }] };
   }

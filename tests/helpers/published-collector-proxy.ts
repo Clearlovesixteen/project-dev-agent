@@ -27,5 +27,5 @@ export async function publishedCollectorProxy(t: TestContext, directory: string,
   proxy.listen(0, "127.0.0.1"); await once(proxy, "listening");
   t.after(() => { proxy.close(); });
   const address = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
-  return { https_proxy: address, HTTPS_PROXY: address, no_proxy: "", NO_PROXY: "", NODE_EXTRA_CA_CERTS: cert };
+  return { PROJECT_DEV_TEST_ISOLATION: "1", PROJECT_DEV_TEST_LOOPBACK_PROXY: address, https_proxy: address, HTTPS_PROXY: address, no_proxy: "", NO_PROXY: "", NODE_EXTRA_CA_CERTS: cert };
 }

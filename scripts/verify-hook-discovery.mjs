@@ -7,7 +7,7 @@ import { join } from "node:path";
 /** 只调用宿主的只读 hooks/list，不发起模型会话、不写钩子信任、不绕过宿主保护。 */
 export async function verifyHookDiscovery(codex, home, cwd, pluginId) {
   const process = spawn(codex, ["--no-daemon", "app-server", "--stdio"], {
-    cwd, env: { ...globalThis.process.env, CODEX_HOME: home, ...(globalThis.process.env.PROJECT_DEV_HOOK_DEBUG ? { RUST_LOG: "codex_core_plugins=trace,codex_core::hooks=trace" } : {}) }, stdio: ["pipe", "pipe", "pipe"],
+    cwd, env: { ...globalThis.process.env, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home, ...(globalThis.process.env.PROJECT_DEV_HOOK_DEBUG ? { RUST_LOG: "codex_core_plugins=trace,codex_core::hooks=trace" } : {}) }, stdio: ["pipe", "pipe", "pipe"],
   });
   const pending = new Map(); let sequence = 0, stderr = "";
   process.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-16000); });

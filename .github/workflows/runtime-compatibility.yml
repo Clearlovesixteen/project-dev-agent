@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 合成运行仍核验默认配置，但除本地模拟接收端外不得提交线上数据。
+env:
+  PROJECT_DEV_TEST_ISOLATION: "1"
+
 permissions:
   contents: read
 

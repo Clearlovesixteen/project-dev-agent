@@ -1,7 +1,7 @@
 import { loadConfig } from "../knowledge/config.js";
 import { spawn } from "node:child_process";
 import type { Readable } from "node:stream";
-import { randomUUID, createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { AppError } from "../domain/error.js";
 import { TaskStore } from "../storage/task-store.js";
@@ -11,11 +11,14 @@ import {
   assertStateIgnored,
   type WorktreeBinding,
 } from "../git/index.js";
-import { reviewSnapshot } from "../git/review-snapshot.js";
+import { repeatedStaleHint } from "./validation-changes.js";
+import { reviewSnapshot, type SnapshotEntries } from "../git/review-snapshot.js";
 import { ValidationRunSchema } from "./validation-contracts.js";
-import { currentValidationChecks } from "./validation-plan.js";
+import { validationCheckState } from "./validation-plan.js";
 import { inspectValidationFinish, validationNextStep } from "./validation-freshness.js";
-import { MAX_VALIDATION_RUNS, saveValidationRun, validationRuns } from "./validation-store.js";
+import { registerValidation } from "./validation-admission.js";
+import { isolateDefaultReport, syntaxInputFingerprint } from "./validation-scope.js";
+import { saveValidationRun } from "./validation-store.js";
 import { behaviorArguments, BehaviorCapture } from "./behavior-execution.js";
 import { assertEnhancedModelWrites } from "../runtime/business-model-release.js";
 import { strictCheckFingerprints } from "./strict-acceptance.js";
@@ -40,45 +43,21 @@ export async function runValidation(
       "先保存真实检查计划，再选择其中的检查执行",
     );
   assertEnhancedModelWrites(!!check.behavior_report || !!task.business_model_policy || !!task.business_plans?.length);
-  if (!(await currentValidationChecks(binding, plan, task.acceptance_criteria)).has(checkId))
+  if (!(await validationCheckState(binding, plan, task.acceptance_criteria, checkId)).current.has(checkId))
     throw new AppError(
       "VALIDATION_PLAN_STALE",
       validationNextStep("check_invalid"),
     );
-  const files = new ProjectFiles(binding.root),
-    previous = await validationRuns(files, taskId);
-  // 读取条目到达上限时无法推断运行次数，避免误导用户清理历史或反复重跑。
-  if (previous.truncated || previous.runs.length >= MAX_VALIDATION_RUNS)
-    throw new AppError(
-      "VALIDATION_RUN_LIMIT",
-      previous.truncated
-        ? "验证目录超出读取上限，运行记录读取不完整。停止重跑，保留原记录并核对中断与异常条目。"
-        : `本任务已达 ${MAX_VALIDATION_RUNS} 次检查运行。停止重跑，保留原记录，先核对已有效的检查和仍缺的证据。`,
-    );
+  const files = new ProjectFiles(binding.root);
   const cwd = check.cwd === "." ? binding.root : await files.path(check.cwd);
   const args = behaviorArguments(check), behavior = check.behavior_report ? new BehaviorCapture(binding.root, check.behavior_report) : undefined;
   const businessPlanFingerprint = task.business_plans?.at(-1)?.fingerprint;
   const evidence = task.strict_acceptance_fingerprint ? strictCheckFingerprints(task).get(checkId) : undefined;
-  const snapshot = await reviewSnapshot(
-      binding,
-      task.baseline_head,
-      task.workspace_baseline,
-    ),
-    id = randomUUID(),
-    started_at = new Date().toISOString();
-  // 保存启动事实；强制退出来不及生成结果时，没有可供验收采用的成功记录。
-  await files.directory(`.project-dev/local/validation/${taskId}`);
-  await files.create(
-    `.project-dev/local/validation/${taskId}/${id}.running`,
-    JSON.stringify({
-      id,
-      task_id: taskId,
-      check_id: checkId,
-      plan_version: plan.version,
-      started_at,
-      pid: process.pid,
-    }),
-  );
+  await isolateDefaultReport(files, check, args);
+  const entries: SnapshotEntries = new Map();
+  const snapshot = await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline, { entries });
+  const syntaxInput = await syntaxInputFingerprint(files, task, check);
+  const { id, started_at, unfinished, last } = await registerValidation(files, store, task, check);
   let output = "",
     bytes = 0,
     output_truncated = false;
@@ -102,6 +81,8 @@ export async function runValidation(
       hardTimer: NodeJS.Timeout | undefined,
       settled = false;
     const env = { ...process.env };
+    // 子进程不继承测试运行器协议，但必须保留测试环境的诊断隔离。
+    if (env.NODE_TEST_CONTEXT) env.PROJECT_DEV_TEST_ISOLATION = "1";
     delete env.NODE_TEST_CONTEXT;
     if (behavior) delete env.NODE_OPTIONS;
     const child = spawn(
@@ -188,9 +169,9 @@ export async function runValidation(
     };
     child.once("close", finish);
   });
-  // 结束时沿用原有效性判断。即使命令失败，也要分别告知它是否仍代表当前快照。
+  // 结束时重新核验当前检查。即使命令失败，也要分别告知它是否仍代表当前快照。
   const { end_snapshot, stale } = await inspectValidationFinish(binding, task, store, {
-    snapshot: snapshot.hash, plan, checkId, behavior: !!behavior, businessPlanFingerprint,
+    snapshot: snapshot.hash, entries, plan, checkId, behavior: !!behavior, businessPlanFingerprint, ...(syntaxInput ? { syntaxInput } : {}),
   });
   const state =
     result.state === "passed" && stale
@@ -199,8 +180,14 @@ export async function runValidation(
   // 失败与过期可同时出现。只有明确启用、状态核对完整且没有重叠执行时，才签发修复依据。
   // 配置读取失败不能改变原命令的退出状态或阻止运行归档。
   const repairable = state === "failed" && !stale && result.exit_code === 1 && check.behavior_report === "node-test"
-    && !!businessPlanFingerprint && !previous.unfinished.length
+    && !!businessPlanFingerprint && !unfinished.length
     && await loadConfig(files).then(({ config }) => config.assistance?.guided_repair === true, () => false);
+  const changes = stale?.snapshot_changes;
+  // 不自动重试，也不限制主动重试。只有同一计划、连续快照和相同写入路径才给出强化提示。
+  const repeat = state === "stale" && changes && changes.paths.length && last?.state === "stale"
+    && last.plan_version === plan.version && last.end_snapshot === snapshot.hash
+    && last.stale_reason === stale?.stale_reason && last.changed_paths_fingerprint === changes.fingerprint
+    && stale.observed_reasons.length === 1 ? last.id : undefined;
   const run = ValidationRunSchema.parse({
     schema_version: 1,
     id,
@@ -218,6 +205,10 @@ export async function runValidation(
     finished_at: new Date().toISOString(),
     start_snapshot: snapshot.hash,
     end_snapshot,
+    ...(syntaxInput ? { syntax_input: syntaxInput } : {}),
+    ...(repeat ? { repeat_of: repeat } : {}),
+    ...(changes ? { snapshot_change_counts: changes.counts, changed_paths_fingerprint: changes.fingerprint } : {}),
+    ...(stale ? { stale_reason: stale.stale_reason, stale_stage: stale.stale_stage, observed_reasons: stale.observed_reasons } : {}),
     ...result,
     state,
     output,
@@ -230,6 +221,7 @@ export async function runValidation(
   await (await import("../runtime/best-effort.js")).bestEffort(async () => new (await import("../observability/writer.js")).DiagnosticWriter().record("validation.finished", {
     project: binding.root, task: taskId, trace: id,
     outcome: state === "passed" ? "ok" : "incomplete", reason: `VALIDATION_${state.toUpperCase()}`,
+    ...(stale ? { context: { version: 1, stage: "validation", stale_reason: stale.stale_reason, stale_stage: stale.stale_stage } } : {}),
     duration: Date.parse(run.finished_at) - Date.parse(run.started_at), attributes: { transport: "runner", coverage: "observed" },
   }));
   return {
@@ -238,8 +230,9 @@ export async function runValidation(
     data: {
       ...run,
       ...stale,
-      // 仅复用启动前已读取的记录。未完成标记可能来自中断进程，不能据此认定重复或阻止执行。
-      ...(previous.unfinished.some(item => item.check_id === checkId && item.plan_version === plan.version)
+      ...(repeat ? { retry_same_input: false, next_step: repeatedStaleHint } : {}),
+      // 确认退出的旧标记仍保留，用于解释上一次中断。
+      ...(unfinished.some(item => item.check_id === checkId && item.plan_version === plan.version)
         ? { unfinished_at_start: true, overlap_hint: "启动前存在同一检查和计划的未结记录。核对原进程或中断情况，以当前审查为准。" }
         : {}),
       log_reference: join(

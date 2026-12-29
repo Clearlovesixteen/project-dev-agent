@@ -10,6 +10,52 @@ interface FieldIssue {
   maximum?: number; minimum?: number; actual?: number; hint?: string; allowed_fields?: string[];
 }
 const MAX_ISSUES = 12;
+// 单行引用可能一次产生多处错误，先覆盖不同字段，再用余量补齐同一类的其他行。
+function representativeIssues(issues: z.ZodError["issues"]) {
+  if (issues.length <= MAX_ISSUES) return issues;
+  const selected = new Map<string, number>();
+  for (const [index, item] of issues.entries()) {
+    const path = item.path.map(k => typeof k === "number" ? "[]" : String(k)).join(".");
+    const key = path + ":" + item.code;
+    if (!selected.has(key)) selected.set(key, index);
+    if (selected.size === MAX_ISSUES) break;
+  }
+  const indexes = new Set(selected.values());
+  for (let i = 0; indexes.size < MAX_ISSUES; i++) indexes.add(i);
+  return [...indexes].sort((a,b) => a-b).map(i => issues[i]!);
+}
+
+/** 仅示意需要修复的局部结构，不回填用户数据，不替模型创造证据或验收关联。 */
+function exampleFor(path: string) {
+  if (path.startsWith("implementation_basis.references")) return { id: "<引用ID>", path: "<相对路径>", quote: "<已读单行原文>" };
+  if (path.startsWith("implementation_basis.decisions")) return { id: "<决策ID>", constraint: "<约束>",
+    implementation: "<实现选择>", reference_ids: ["<已有引用ID>"], acceptance_id: "<已有验收ID>" };
+  if (path.startsWith("validation_plan.checks")) return { id: "<检查ID>", description: "<验证目标>",
+    command: "<可执行文件>", args: ["<单个参数>"], acceptance_ids: ["<已有验收ID>"] };
+  if (path.startsWith("business_deltas[") && path.includes(".sources")) return { id: "<来源ID>", kind: "code",
+    path: "<相对路径>", sha256: "<文件实际摘要>", line: 1, quote: "<该行原文>" };
+  if (/^(?:change_items|corrections)\[\d+\]\.sources/.test(path)) return { kind: "code", reference: "<实际来源>" };
+  if (path.includes(".evidence")) return { kind: "test", reference: "<真实测试记录>", summary: "<实际结果>" };
+  if (path.startsWith("requirement_sources")) return { id: "<来源ID>", kind: "request" };
+  if (path === "paths") return ["<仓库相对路径>"];
+  if (path.startsWith("code_locations")) return { path: "<仓库相对路径>", symbol: "<已有符号>" };
+}
+
+/** 限制静态示例及重复提示体积，保留省略计数，避免错误修复过程中静默丢失后续问题。 */
+export function inputExamples(issues: FieldIssue[], total: number) {
+  const seen = new Set<string>();
+  const examples: { field: string; shape: unknown }[] = [];
+  for (const issue of issues) {
+    const shape = exampleFor(issue.field);
+    if (!shape || seen.has(JSON.stringify(shape))) continue;
+    seen.add(JSON.stringify(shape));
+    const field = issue.field.match(/^.*?\[\d+\](?:\.(?:sources|evidence)(?:\[\d+\])?)?/)?.[0] ?? issue.field;
+    // 缺整组字段时展示数组。若仅某一行有误，直接返回该行的结构。
+    examples.push({ field, shape: /(?:^|\.)(?:references|decisions|checks|sources|evidence|requirement_sources|code_locations)$/.test(field) ? [shape] : shape });
+    if (examples.length >= 4) break;
+  }
+  return { ...(examples.length ? { examples } : {}), ...(total > issues.length ? { omitted_issues: total - issues.length } : {}) };
+}
 /** 错误路径只重复检查有界集合，避免对已经过大的输入再进行整表校验。 */
 function boundedRows(record: unknown, field: string): record is Record<string, unknown> {
   if (!record || typeof record !== "object") return false;
@@ -46,7 +92,7 @@ const fixedRules = new Set([
 
 /** 保留出错元素的下标，便于直接修正该项。仅返回契约限制、选项和数量。 */
 export function inputFieldIssues(error: z.ZodError, raw: unknown, contract?: z.ZodObject): FieldIssue[] {
-  return error.issues.slice(0, MAX_ISSUES).map(issue => {
+  return representativeIssues(error.issues).map(issue => {
     const field = issue.path.reduce<string>((prefix, key) => typeof key === "number"
       ? prefix + "[" + key + "]" : [prefix, String(key)].filter(Boolean).join("."), "") || "arguments";
     // 高频误填只补充契约形状，不回显或替调用者编造来源、证据、命令参数。
@@ -92,7 +138,7 @@ export function fieldIssueMessage(issue?: FieldIssue) {
 /** 查询和发布沿用 SDK 公布的严格限制，返回一条可修正的结构化错误，绝不截断后静默执行。 */
 export function projectInputFailure(error: z.ZodError, raw: unknown, contract: z.ZodObject): ToolResult {
   const issues = inputFieldIssues(error, raw, contract), code = "PROJECT_INPUT_INVALID";
-  return { outcome: "error", code, data: { field_issues: issues, retry_same_input: false },
+  return { outcome: "error", code, data: { field_issues: issues, retry_same_input: false, ...inputExamples(issues, error.issues.length) },
     diagnostics: [{ code, message: fieldIssueMessage(issues[0]) + "修正参数后再提交。" }] };
 }
 

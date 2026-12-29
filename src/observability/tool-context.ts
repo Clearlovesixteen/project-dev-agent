@@ -12,6 +12,8 @@ export function inputDiagnosticContext(tool: string, raw: unknown): DiagnosticCo
   const input = object(raw);
   const stage = tool === "project_prepare" || tool.startsWith("plugin_") ? "scope" : tool.startsWith("task_") ? "task" : "context";
   return { version: 1, stage,
+    ...(tool === "task_check" ? { check_mode: input.mode === "resume" ? "resume" as const : "full" as const } : {}),
+    ...(tool === "task_update" && input.review_after_update === true ? { check_mode: "inline" as const } : {}),
     ...(tool === "task_open" ? { task_kind: input.task_kind === "merge_recovery" ? "merge_recovery" as const : "development" as const,
       recovery_source: typeof input.resolution_source === "string" ? "selected" as const : "not_selected" as const } : {}),
   };
@@ -22,6 +24,13 @@ export function toolDiagnosticContext(tool: string, input: DiagnosticContext | u
   result: { outcome?: string; code?: string; data?: Record<string, unknown> }, interaction?: InteractionContext): DiagnosticContext {
   const value: DiagnosticContext = { ...inputDiagnosticContext(tool, {}), ...input };
   const data = object(result.data);
+  // 字段名只在本地映射为有限类别。第三方提交的原值、错误消息和拼错的键不进入诊断。
+  if (result.code === "TASK_INPUT_INVALID" || result.code === "TASK_INPUT_RETRY_STOPPED" || result.code === "PROJECT_INPUT_INVALID") {
+    const group = Array.isArray(data.fields) && typeof data.fields[0] === "string" ? data.fields[0].split(".")[0] : undefined;
+    value.input_group = result.code === "PROJECT_INPUT_INVALID" ? "project" : group === "implementation_basis" ? "basis"
+      : group === "validation_plan" ? "validation" : group === "acceptance_criteria" ? "acceptance"
+      : group === "change_items" ? "changes" : group?.startsWith("business_") ? "business" : "other";
+  }
   // 模型、经验等记录也有 id；只有任务工具返回的数据才具有任务语义。
   const task = tool === "task_check" ? object(data.recorded_task)
     : ["task_open", "task_update"].includes(tool) ? data : {};

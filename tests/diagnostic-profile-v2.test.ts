@@ -220,3 +220,41 @@ test("拒绝摘要有界且30天过期清理不覆盖正在上传的数据", asy
   assert.equal(ledger.records.length, 99); assert.equal(ledger.truncated, 5);
   assert.ok(ledger.records.every((item: { at: string }) => Date.parse(item.at) >= Date.now() - 30 * 86_400_000));
 });
+
+// 模拟滚动升级的接收端，明确拒收新枚举时只能降级对应的行，已确认的明细绝不重新计数。
+for (const again of [false, true]) test(`旧 v2 拒收新增上下文后只降级一次，第二次拒绝 ${again}`, async t => {
+  const s = await receiver(t, (_path, batch, response, call) => v2Ack(response, batch, call === 1 ? 1 : again ? 0 : -1));
+  const events = s.events(3);
+  const original = events[1]!;
+  const extra = { stale_reason: "plan_changed", stale_stage: "task", input_group: "basis", context_refresh: "reused",
+    timings_ms: { handler: 24 }, check_mode: "full", guard_progress: "first" };
+  await s.set([events[0], { ...original, context: { ...original.context, ...extra } }, events[2]]);
+  const receipt = await uploadDiagnostics(s.home);
+  assert.equal(receipt.sent, again ? 2 : 3);
+  assert.equal(receipt.omitted, again ? 0 : 1);
+  assert.equal(receipt.rejected, again ? 1 : 0);
+  assert.deepEqual(s.calls.map(r => r.batch.events.length), [3, 1]);
+  assert.deepEqual(s.calls[1]!.batch.events[0], original);
+  assert.equal((await s.receipts()).records[0].rejected[0]?.index, again ? 1 : undefined);
+});
+
+test("升级过程中的新收集端原样接受结构化扩展，旧字段继续接收", async () => {
+  const s = collector(), old = example();
+  const current = { ...old, event_id: randomUUID(), context: { ...old.context!, stale_reason: "snapshot_changed" as const,
+    timings_ms: { handler: 42 }, guard_progress: "repeated" as const } };
+  const response = await s.send([old, current]);
+  assert.equal(response.status, 200);
+  const ack = await response.json() as { accepted_indexes: number[] };
+  assert.deepEqual(ack.accepted_indexes, [0, 1]);
+  assert.equal(s.stored.size, 2);
+});
+
+test("结构异常的回执和批次确认错误独立记录，诊断不含接收端正文", async t => {
+  const s = await receiver(t, (_path, _batch, response) => response.end('{"message":"example-private-content"}'));
+  await s.set(s.events(1));
+  assert.equal((await uploadDiagnostics(s.home)).state, "unavailable");
+  assert.equal((await s.cursor()).last_error, "UPLOAD_RESPONSE_INVALID");
+  const { events } = await s.writer.read();
+  assert.ok(events.some(e => e.reason_code === "UPLOAD_RESPONSE_INVALID"));
+  assert.ok(!JSON.stringify(events).includes("example-private-content"));
+});

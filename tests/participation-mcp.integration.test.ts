@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -377,4 +377,150 @@ test("更新后一次取得真实紧凑审查，保留阻塞项与待修状态�
   assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length);
   const retry = await s.call("task_update", request);
   assert.equal(retry.outcome, "error"); assert.equal((retry.data as any)?.review, undefined);
+});
+
+/** 捕获当前一次真实门禁返回，不依赖后台上报或任何全局模式。 */
+async function authGuard(s: Awaited<ReturnType<typeof setup>>, id: string, extra: object = {}) {
+  let context: import("../src/observability/diagnostic-context.js").DiagnosticContext | undefined;
+  const result = await handleHook({ cwd: s.fixture.path, ...s.session, hook_event_name: "PreToolUse",
+    tool_name: "apply_patch", tool_input: { patch: patchFor("src/auth.js") }, tool_use_id: id, ...extra },
+    "/installed/project-dev-agent", s.home, { onDiagnostic: value => { context = value; } });
+  return { blocked: denied(result), context: context!, detail: JSON.stringify(result) };
+}
+
+test("重复门禁只改提示，不刷新参与记录；同操作满足条件后恢复，跨轮次与命令重新计数", async t => {
+  const s = await setup(t);
+  assert.equal((await s.call("project_prepare", { apply: true })).outcome, "ok");
+  const binding = await bindWorktree(s.fixture.path);
+  const store = new ParticipationStore(s.home);
+  const read = () => store.read(binding.root, s.session, binding.branch);
+  const before = await read();
+  for (const attempt of ["first", "repeated", "stalled"]) {
+    const result = await authGuard(s, attempt);
+    assert.equal(result.blocked, true);
+    assert.equal(result.context.guard_progress, attempt, result.detail);
+    if (attempt === "repeated") assert.match(result.detail, /重复查询前/);
+    if (attempt === "stalled") assert.match(result.detail, /停止重复调用/);
+  }
+  assert.deepEqual(await read(), before);
+  const { files, path } = await store.advisory(binding.root, s.session, binding.branch);
+  assert.doesNotMatch(await files.read(path), /auth\.js|已计划的认证说明|native-owner|native-turn/);
+  const snapshot = await files.read(path);
+  const readOnly = await authGuard(s, "readonly", { tool_name: "exec_command", tool_input: { cmd: "rg -n token src" } });
+  assert.equal(readOnly.blocked, false);
+  assert.equal(readOnly.context.guard_progress, undefined);
+  assert.equal(await files.read(path), snapshot);
+  const other = await authGuard(s, "other-turn", { turn_id: "other" });
+  assert.equal(other.context.guard_progress, "first");
+  const shell = await authGuard(s, "unknown", { tool_name: "exec_command", tool_input: { cmd: "node custom-writer.js" } });
+  assert.equal(shell.blocked, true);
+  assert.match(shell.detail, /无法可靠识别/);
+  const changed = await authGuard(s, "changed");
+  assert.equal(changed.context.guard_progress, "first");
+  await prepareAuthWrite(s);
+  const recovered = await authGuard(s, "recovered");
+  assert.equal(recovered.blocked, false, recovered.detail);
+  assert.equal(recovered.context.guard_progress, "recovered");
+});
+
+test("过期上下文只对核验过的原目标本次续用；目标或来源变化要求精准重查", async t => {
+  const s = await setup(t);
+  await prepareAuthWrite(s);
+  const binding = await bindWorktree(s.fixture.path), store = new ParticipationStore(s.home);
+  const expired = Date.now() - 31 * 60_000;
+  await store.change(binding.root, s.session, binding.branch, state => { state.context_at = expired; });
+  const read = () => store.read(binding.root, s.session, binding.branch);
+  const initial = await read();
+  assert.ok(initial?.context_proof, JSON.stringify(initial));
+  assert.equal(initial.context_task, initial.task_id);
+  for (const extra of [{ session_id: "other" }, { agent_id: "other" }, { turn_id: "other" },
+    { tool_input: { patch: patchFor("src/unseen.js") } }]) {
+    const probe = await authGuard(s, "reject", extra);
+    assert.equal(probe.blocked, true, probe.detail);
+    assert.notEqual(probe.context.context_refresh, "reused");
+  }
+  const recovered = await authGuard(s, "fresh");
+  assert.equal(recovered.blocked, false, recovered.detail + JSON.stringify(recovered.context));
+  assert.equal(recovered.context.context_refresh, "reused");
+  assert.equal((await read())?.context_at, expired);
+  const source = join(binding.root, "src/auth.js");
+  await writeFile(source, await readFile(source, "utf8") + "\n// 后续发生了变化\n");
+  const stale = await authGuard(s, "stale");
+  assert.equal(stale.blocked, true);
+  assert.equal(stale.context.context_refresh, "invalidated");
+  assert.match(stale.detail, /project_context.*src\/auth\.js/);
+  assert.deepEqual((await read())?.pending_tools, ["fresh"]);
+});
+
+test("过期上下文走紧凑查询，绑定当前任务及原回执，不跨分支、会话重载和模型事务", async t => {
+  const s = await setup(t);
+  await prepareAuthWrite(s);
+  const binding = await bindWorktree(s.fixture.path), store = new ParticipationStore(s.home);
+  const lookup = await s.call("project_context", { view: "compact", paths: ["src/auth.js"] });
+  assert.notEqual(lookup.outcome, "error");
+  // 在隔离目录将参与资格与真实 MCP 交付时间一起推进到 30 分钟后。
+  const old = Date.now() - 31 * 60_000;
+  const dir = join(s.home, "project-dev-agent", "contexts");
+  const files = (await readdir(dir)).filter(name => name.endsWith(".json"));
+  assert.equal(files.length, 1);
+  const path = join(dir, files[0]!);
+  const delivery = { ...JSON.parse(await readFile(path, "utf8")), issued_at: old };
+  await writeFile(path, JSON.stringify(delivery));
+  const state = await store.change(binding.root, s.session, binding.branch, entry => { entry.context_at = old; });
+  assert.equal(state.context_task, state.task_id);
+  s.session.turn_id = "next-turn";
+  const pending = await authGuard(s, "before-resume");
+  assert.equal(pending.blocked, true);
+  assert.match(pending.detail, /task_check/);
+  assert.equal((await s.call("task_check", { mode: "resume" })).code, "TASK_CONTINUATION_READY");
+  const accepted = await authGuard(s, "compact");
+  assert.equal(accepted.blocked, false, accepted.detail);
+  assert.equal(accepted.context.context_refresh, "reused");
+  assert.equal(JSON.parse(await readFile(path, "utf8")).issued_at, old);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=" + devNull, "-C", binding.root, ...args],
+    { stdio: "pipe", env: { HOME: s.home, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1" } });
+  git("checkout", "-b", "separate");
+  const separate = await authGuard(s, "separate");
+  assert.equal(separate.blocked, true);
+  assert.notEqual(separate.context.context_refresh, "reused");
+  git("checkout", "-");
+  await writeFile(path, JSON.stringify({ ...delivery, turn_id: "foreign" }));
+  assert.equal((await authGuard(s, "invalid-receipt")).blocked, true);
+  await writeFile(path, JSON.stringify(delivery));
+  await store.change(binding.root, s.session, binding.branch, entry => { entry.context_task = "other"; });
+  assert.equal((await authGuard(s, "other-task")).blocked, true);
+  await store.change(binding.root, s.session, binding.branch, entry => { entry.context_task = state.task_id!; });
+  await publishModelShadow(binding, { id: "model", module: "auth", revision: 1, related_versions: [{ path: "src/auth.js", sha256: "a".repeat(64) }] });
+  const model = await authGuard(s, "transaction");
+  assert.equal(model.blocked, true);
+  assert.equal(model.context.context_refresh, "invalidated");
+  await s.hook({ hook_event_name: "SessionStart", source: "compact" });
+  assert.equal((await store.read(binding.root, s.session, binding.branch))?.context_proof, undefined);
+  assert.equal((await authGuard(s, "restart")).blocked, true);
+});
+
+test("紧凑查询裁剪掉的第 5 个文件不能续用，已交付目标仍可续用且所有依赖继续核验", async t => {
+  const s = await setup(t);
+  await prepareAuthWrite(s);
+  const binding = await bindWorktree(s.fixture.path), store = new ParticipationStore(s.home);
+  const task = (await new TaskStore(binding.root).active())!;
+  const hidden = "src/view.js";
+  assert.equal((await s.call("task_update", { task_id: task.id, expected_revision: task.revision,
+    change_items: [...task.change_items, { id: "view", target_path: hidden, action: "modify",
+      requirement: "补充视图内认证说明", rationale: "保持认证提示一致", sources: [{ kind: "code", reference: hidden }] }],
+  })).code, "TASK_UPDATED");
+  const lookup = await s.call("project_context", { view: "compact", paths: ["src"], limit: 5 });
+  const shown = (lookup.data as { files: { path: string }[] }).files.map(item => item.path);
+  assert.ok(shown.includes("src/auth.js"));
+  assert.ok(!shown.includes(hidden));
+  const state = await store.change(binding.root, s.session, binding.branch, entry => { entry.context_at = Date.now() - 31 * 60_000; });
+  assert.ok(state.context_proof && state.context_proof.sources.length >= 5);
+  const omitted = await authGuard(s, "hidden", { tool_input: { patch: patchFor(hidden) } });
+  assert.equal(omitted.blocked, true, JSON.stringify(omitted));
+  assert.match(omitted.detail, /project_context.*view\.js/);
+  assert.equal((await authGuard(s, "visible")).context.context_refresh, "reused");
+  await writeFile(join(binding.root, hidden), "// 被裁剪的依赖发生变化\n");
+  const changed = await authGuard(s, "changed-dependency");
+  assert.equal(changed.blocked, true);
+  assert.equal(changed.context.context_refresh, "invalidated");
 });

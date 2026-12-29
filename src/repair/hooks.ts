@@ -50,7 +50,7 @@ export async function reserveRepair(input: NativeHookInput, binding: WorktreeBin
       available(ledger, intent);
       const state = await store.read(binding.root, actor, binding.branch);
       requireEvidence(state?.repair_intent?.issued === intent.issued && state.repair_intent.patch === intent.patch
-        && state.task_id === task.id && !state.pending_tools.length && !state.completed_tools.includes(input.tool_use_id!)
+        && state.task_id === task.id && !state.pending_tools.length && state.failed_write_at === undefined && !state.completed_tools.includes(input.tool_use_id!)
         && !ledger.completed.some(item => item.event === event), "已有在途或重复工具调用，暂停自动修改。");
       // 锁内重读原运行，避免在锁外的来源和语法检查期间切换、删除或替换运行记录。
       const run = await readValidationRun(files, task.id, intent.run_id);
@@ -60,7 +60,7 @@ export async function reserveRepair(input: NativeHookInput, binding: WorktreeBin
       await save();
       // 仍在任务锁内登记配对事件，撤销、下一项申请和并发回执不能挤入两步之间。
       await store.change(binding.root, actor, binding.branch, next => {
-        requireEvidence(next.repair_intent?.issued === intent.issued && !next.pending_tools.length && !next.repair_pending, unknown);
+        requireEvidence(next.repair_intent?.issued === intent.issued && !next.pending_tools.length && next.failed_write_at === undefined && !next.repair_pending, unknown);
         next.repair_pending = { tool: input.tool_use_id!, intent };
         next.guard_seen = true; next.basis_receipt = basis;
         next.pending_tools.push(input.tool_use_id!);

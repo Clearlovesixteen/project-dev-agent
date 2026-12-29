@@ -12,6 +12,7 @@ import { VERSION } from "../version.js";
 import { DiagnosticEvent, type TelemetryAttributes, type TelemetryEvent } from "./contracts.js";
 import { DiagnosticContext } from "./diagnostic-context.js";
 import { toolDiagnosticContext } from "./tool-context.js";
+import { collectTimings, timed } from "./timings.js";
 import { pruneUploadReceipts } from "./upload-receipts.js";
 import { currentInteraction } from "../workflow/interaction.js";
 import { bestEffort } from "../runtime/best-effort.js";
@@ -208,7 +209,8 @@ export class DiagnosticWriter {
     try {
       // 旧日期也可能尚在发送。与上传共用锁，以免发送器列完文件后被另一进程删除。
       release = await acquireFileLock(files, `${ROOT}/upload.lock`, "UPLOAD_BUSY");
-      for (const name of (await eventFiles(files, true)).names) {
+      const { names, meters } = await eventFiles(files, true);
+      for (const name of [...names, ...meters]) {
         if (Date.parse(name.slice(0, 10)) < Date.now() - RETENTION_MS)
           await unlink(await files.path(`${EVENT_DIRECTORY}/${name}`));
       }
@@ -222,10 +224,15 @@ export class DiagnosticWriter {
 /** 包装仅统计本插件动作；结构化 error 和 incomplete 不能被一次正常 Promise 完成掩盖。 */
 export async function observeTool<T>(writer: DiagnosticWriter, tool: NonNullable<TelemetryAttributes["tool"]>, project: string | undefined,
   action: () => Promise<T>, transport: "mcp" | "cli" = "mcp",
-  metadata: { task_id?: string; input_kind?: TelemetryAttributes["input_kind"]; context?: DiagnosticContext } = {}): Promise<T> {
+  metadata: { task_id?: string; input_kind?: TelemetryAttributes["input_kind"]; context?: DiagnosticContext } = {},
+  register?: (result: T) => Promise<void>): Promise<T> {
   const call = randomUUID(), started = performance.now(), interaction = currentInteraction(), trace = interaction?.turn_id ?? interaction?.operation_id ?? randomUUID();
+  const stages: NonNullable<DiagnosticContext["timings_ms"]> = {};
   try {
-    const result = await action();
+    const result = await collectTimings(stages, () => timed("handler", action));
+    // 历史 duration_ms 仍是处理器耗时。参与登记单独计时，不把登记、回执、写日志混作业务耗时。
+    const elapsed = performance.now() - started;
+    if (register) await collectTimings(stages, () => register(result));
     // 诊断提取与写入一起降级，不能让遥测异常把业务成功改成失败。
     await bestEffort(async () => {
       const envelope = (result && typeof result === "object" ? result : {}) as { structuredContent?: { outcome?: string; code?: string; data?: Record<string, unknown> }; outcome?: string; code?: string; data?: Record<string, unknown> };
@@ -238,7 +245,8 @@ export async function observeTool<T>(writer: DiagnosticWriter, tool: NonNullable
         reason: value.code && /^[A-Z][A-Z0-9_]{0,79}$/.test(value.code) ? value.code : "OK" };
       // 主调用和派生事件一次提交，减少重复锁定，也让查询能等待整个调用的记录。
       const records: DiagnosticRecord[] = [{ name: "tool.finished", input: { ...common,
-        ...(interaction?.operation_id ? { operation: interaction.operation_id } : {}), duration: performance.now() - started,
+        ...(interaction?.operation_id ? { operation: interaction.operation_id } : {}), duration: elapsed,
+        context: { ...context, timings_ms: stages },
         attributes: { tool, transport, ...projectionMetrics(tool, value.data ?? {}) } } }];
       const eventName = tool === "task_open" ? value.code === "TASK_OPENED" ? "workflow.bound" : undefined : tool === "task_update" ? "task.transitioned"
         : tool === "task_check" && value.data?.mode !== "resume" ? "quality.checked" : tool === "project_model_record" || tool === "project_model_apply" ? "model.changed"
@@ -262,7 +270,7 @@ export async function observeTool<T>(writer: DiagnosticWriter, tool: NonNullable
     return result;
   } catch (error) {
     const reason = error && typeof error === "object" && "code" in error && typeof error.code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(error.code) ? error.code : "TOOL_FAILED";
-    await bestEffort(() => writer.record("tool.finished", { ...(project ? { project } : {}), ...(metadata.task_id ? { task: metadata.task_id } : {}), ...(interaction ? { session: interaction.session_id } : {}), trace, call, context: toolDiagnosticContext(tool, metadata.context, { outcome: "error", code: reason }, interaction), duration: performance.now() - started, outcome: "error", reason, attributes: { tool, transport } }));
+    await bestEffort(() => writer.record("tool.finished", { ...(project ? { project } : {}), ...(metadata.task_id ? { task: metadata.task_id } : {}), ...(interaction ? { session: interaction.session_id } : {}), trace, call, context: { ...toolDiagnosticContext(tool, metadata.context, { outcome: "error", code: reason }, interaction), timings_ms: stages }, duration: performance.now() - started, outcome: "error", reason, attributes: { tool, transport } }));
     throw error;
   }
 }

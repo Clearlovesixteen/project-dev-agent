@@ -19,7 +19,7 @@ test("任务 MCP 汇总旧格式错误，精简引用绑定真实原文，纠正
   const client = new Client({ name: "contract-regression", version: "1" }); t.after(() => client.close());
   const script = fileURLToPath(new URL("../src/cli.js", import.meta.url));
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [script, "serve", "--project", fixture.path],
-    env: { HOME: home, CODEX_HOME: home, PATH: process.env.PATH ?? "" }, stderr: "pipe" }));
+    env: { HOME: home, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home, PATH: process.env.PATH ?? "" }, stderr: "pipe" }));
   const tools = (await client.listTools()).tools;
   for (const name of ["task_open", "task_update"]) {
     const schema = tools.find(tool => tool.name === name)!.inputSchema;
@@ -142,7 +142,7 @@ test("关闭候选指引后紧凑错误沿用旧合同，真实校验仍然拒�
   const client = new Client({ name: "guidance-rollback", version: "1" }); t.after(() => client.close());
   const script = fileURLToPath(new URL("../src/cli.js", import.meta.url));
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [script, "serve", "--project", fixture.path],
-    env: { HOME: home, CODEX_HOME: home, PATH: process.env.PATH ?? "", PROJECT_DEV_GUIDANCE: "off" }, stderr: "pipe" }));
+    env: { HOME: home, PROJECT_DEV_TEST_ISOLATION: "1", CODEX_HOME: home, PATH: process.env.PATH ?? "", PROJECT_DEV_GUIDANCE: "off" }, stderr: "pipe" }));
   const invoke = async (name: string, args: Record<string, unknown>) => ToolResultSchema.parse((await client.callTool({ name, arguments: args })).structuredContent);
   const invalid = await invoke("task_open", { response_view: "compact", requirement: "缺少验收", other: "旧参数" });
   assert.equal(invalid.code, "TASK_INPUT_INVALID"); assert.equal((invalid.data as any).guidance_v1, undefined);

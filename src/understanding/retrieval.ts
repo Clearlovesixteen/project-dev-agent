@@ -19,10 +19,18 @@ export function queryTerms(text: string): string[] {
 }
 const canonical = (value: string) => value.replace(/[^a-z0-9\u3400-\u9fff]/gi, "").toLowerCase();
 
-export const lexicalProvider: RetrievalProvider = {
-  name: "lexical",
-  rank(entry, query) {
-    const terms = queryTerms(query), raw = query.toLowerCase(), compact = canonical(query);
+/** 一次查询只拆分一次需求文本。符号及标识符跨文件重复时复用分词，结果不跨查询共享。 */
+function lexicalRanker(query: string) {
+  const terms = queryTerms(query), raw = query.toLowerCase(), compact = canonical(query);
+  const tokens = new Map<string, string[]>();
+  function wordsOf(value: string) {
+    const found = tokens.get(value);
+    if (found) return found;
+    const words = queryTerms(value);
+    if (tokens.size < 4096) tokens.set(value, words);
+    return words;
+  }
+  return (entry: MapFile): RetrievalMatch => {
     if (!terms.length) return { score: 0, reasons: [], symbol: null };
     const reasons: RetrievalMatch["reasons"] = []; let score = 0; let symbol: string | null = null; let symbolScore = 0;
     const symbols = entry.symbols ?? [], identifiers = entry.identifiers ?? [];
@@ -30,20 +38,25 @@ export const lexicalProvider: RetrievalProvider = {
     if (exact.length) { score += 120; reasons.push({ kind: "exact_symbol", terms: exact.slice(0, 4) }); symbol = exact[0]!; }
     const symbolHits = new Set<string>();
     for (const name of symbols) {
-      const words = new Set(queryTerms(name)), hits = terms.filter(term => words.has(term));
+      const words = new Set(wordsOf(name)), hits = terms.filter(term => words.has(term));
       for (const hit of hits) symbolHits.add(hit);
       if (!exact.length && hits.length > symbolScore) { symbolScore = hits.length; symbol = name; }
     }
     const add = (kind: string, hits: string[], weight: number) => { if (hits.length) { score += hits.length * weight; reasons.push({ kind, terms: hits.slice(0, 10) }); } };
     add("symbol_words", [...symbolHits], 16);
-    const identifierWords = new Set(identifiers.flatMap(queryTerms));
+    const identifierWords = new Set(identifiers.flatMap(wordsOf));
     add("identifier_words", terms.filter(term => identifierWords.has(term)), 5);
     const pathWords = new Set(queryTerms(entry.path));
     add("path_words", terms.filter(term => pathWords.has(term)), 4);
     const metadata = [entry.module, entry.role, ...entry.imports.map(item => item.specifier)].join(" ").toLowerCase();
     add("module_or_import", terms.filter(term => metadata.includes(term)), 2);
     return { score, reasons, symbol };
-  },
+  };
+}
+
+export const lexicalProvider: RetrievalProvider = {
+  name: "lexical",
+  rank(entry, query) { return lexicalRanker(query)(entry); },
 };
 
 // MCP 常驻期间仅保存少量词法评分。业务正文、来源核验及最终任务校验都在请求内实时完成。
@@ -58,11 +71,12 @@ export function queryRanking(query: string, snapshot?: { project: string; chunks
     if (recentRankings.size >= 4) recentRankings.delete(recentRankings.keys().next().value!);
     recentRankings.set(key, previous);
   }
+  let scoreEntry: ReturnType<typeof lexicalRanker> | undefined;
   const matches = new WeakMap<MapFile, RetrievalMatch>();
   return { name: lexicalProvider.name, rank(entry) {
     let match = matches.get(entry) ?? previous?.get(entry.path);
     if (!match) {
-      match = lexicalProvider.rank(entry, query);
+      match = (scoreEntry ??= lexicalRanker(query))(entry);
       if (previous && previous.size < 4_000) previous.set(entry.path, match);
     }
     matches.set(entry, match);

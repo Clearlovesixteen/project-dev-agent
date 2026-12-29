@@ -15,7 +15,12 @@ import { businessPlanRequired } from "../quality/business-plan-policy.js";
 import { reviewSnapshot } from "../git/review-snapshot.js";
 import { plannedModelWriteIssues } from "./planned-model-write.js";
 import { domainGuidance } from "../tools/task-guidance.js";
+import { guardProgress, recoveryHint, contextRequest } from "./guard-progress.js";
+import { refreshForWrite } from "../context/refresh.js";
 import { guidanceEnabled } from "../runtime/guidance-release.js";
+
+// 续用与新会话归档冲突时不发布写入回执，交由调用方按新身份恢复。
+class RefreshSuperseded extends Error {}
 
 function inputStaging(input: NativeHookInput, targets: readonly string[]) {
   return input.tool_name === "apply_patch" && targets.length > 0
@@ -51,12 +56,16 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   if (!kind) return { output: {}, reason: "READ_ONLY_OR_UNSUPPORTED", ready: false };
   const uncertain = analysis.decision?.classification === "unknown"
     ? "当前复杂命令尚不能可靠确认是否只读。仅需阅读时，保持原意拆分为可判定的读取步骤；实际修改仍须完成准备。" : "";
-  let observedTask: string | undefined;
-  const stop = (reason: string, instruction: string) => {
+  const store = new ParticipationStore(home);
+  let observedTask: string | undefined, revision: number | undefined;
+  let observedState: Awaited<ReturnType<ParticipationStore["read"]>>;
+  const scope = () => ({ task: observedTask, revision, generation: observedState?.generation, context: observedState?.context_id });
+  const stop = async (reason: string, instruction: string) => {
     diagnostic.decision = "deny";
     diagnostic.required_action = reason === "TASK_BINDING_REQUIRED" && diagnostic.task_state === "not_bound" ? "check_task"
       : reason === "TASK_TURN_REVIEW_REQUIRED" && !interaction.turn_id ? "review_runtime" : diagnosticAction(reason);
-    return { output: denyWrite(`Project Dev Agent：${uncertain}${instruction}\nproject=${binding.root}。再次遇到同一提示且条件没变化时，停止原样重试。`), reason, ready: false, ...(observedTask ? { task: observedTask } : {}) };
+    const progress = await guardProgress(store, binding, interaction, input, diagnostic, scope(), reason);
+    return { output: denyWrite(`Project Dev Agent：${uncertain}${instruction}\nproject=${binding.root}。${recoveryHint(progress, reason, targets)}`), reason, ready: false, ...(observedTask ? { task: observedTask } : {}) };
   };
   diagnostic.stage = "state";
   try { await assertStateIgnored(binding); }
@@ -67,15 +76,18 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   // 不放行对 tasks、模型、检查结果或任意业务路径的直接写入。
   if (inputStaging(input, targets)) { diagnostic.decision = "allow"; diagnostic.required_action = "none"; return { output: {}, reason: "PLUGIN_INPUT_STAGING", ready: true, coverage: "partial" }; }
   diagnostic.stage = "context";
-  const store = new ParticipationStore(home), state = await store.read(binding.root, interaction, binding.branch);
-  diagnostic.context_state = !state || !state.context_at ? "missing" : Date.now() - state.context_at > 30 * 60_000 ? "expired" : !state.context_ready || state.branch !== binding.branch ? "not_ready" : "ready";
+  const state = observedState = await store.read(binding.root, interaction, binding.branch);
+  diagnostic.context_state = !state || !state.context_at ? "missing" :
+    !state.context_ready || state.branch !== binding.branch || state.context_at > Date.now()
+      || (state.context_task && state.context_task !== state.task_id) ? "not_ready" :
+    Date.now() - state.context_at > 30 * 60_000 ? "expired" : "ready";
   const tasks = new TaskStore(binding.root);
   diagnostic.stage = "task";
   // 先识别已确认的归属冲突。缺上下文时只做有界查找，不能拖住恢复提示或放行写入。
   const task = diagnostic.context_state === "ready" ? await tasks.active(binding.branch)
     : await tasks.active(binding.branch, AbortSignal.timeout(250)).catch(() => null);
   if (task) {
-    observedTask = task.id; diagnostic.task_phase = task.phase;
+    observedTask = task.id; revision = task.revision; diagnostic.task_phase = task.phase;
     diagnostic.task_kind = task.workspace_baseline?.merge_recovery ? "merge_recovery" : "development";
     diagnostic.stage = "owner";
     const owner = interactionOwner(interaction);
@@ -86,12 +98,32 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
     if (otherOwner) return stop("TASK_SESSION_MISMATCH",
       `本分支任务属于另一聊天（任务 ${task.id}）。先核对是否延续原需求。续作请回原会话，独立需求再确认是否另用工作树或由原会话挂起。不得自动接管或新建工作树。`);
   } else if (task === undefined) diagnostic.task_state = "missing";
+  // 明确无法核对目标时，查上下文或建任务都不能改变判定。先给有效的替代动作。
+  // 正式验证入口和冲突恢复另有精确的命令核验，不能被提前拒绝。
+  const validation = !!task && kind === "shell" && savedValidation(analysis.words, input, binding, task, pluginRoot);
+  if (kind === "shell" && targetResolution === "unknown" && task !== null && !task?.workspace_baseline?.merge_recovery && !validation) {
+    diagnostic.stage = "target"; diagnostic.target_scope = "unknown";
+    // 已确认无任务时一次说清两个条件。只读操作不需要建任务，创建任务也不会放行未知目标。
+    const missing = task === undefined ? "本分支没有活跃任务。仅在确认需要修改时，先按目标查询项目依据并登记任务和范围。" : "";
+    return stop("WRITE_TARGET_UNKNOWN", "无法可靠识别 shell 写入目标。" + missing +
+      "请拆成明确的单文件修改命令，或使用 apply_patch 并提供标准文件头。不能按未知目标放行。");
+  }
+  if (diagnostic.context_state === "expired" && state && task) {
+    // 确认旧任务有续用凭据时，先引导本轮轻量续接。不能用上下文查询代替显式任务确认。
+    if (state.context_proof && state.task_id === task.id && state.context_task === task.id &&
+      !task.workspace_baseline?.merge_recovery && interaction.turn_id && state.last_turn !== interaction.turn_id) {
+      diagnostic.stage = "turn"; diagnostic.task_state = "not_confirmed_this_turn";
+      return stop("TASK_TURN_REVIEW_REQUIRED", '本轮尚未核对任务。仅在延续同一需求时先 task_check(mode="resume")，原有依据将按本次修改目标复核。');
+    }
+    diagnostic.context_refresh = await refreshForWrite(binding, task, state, interaction, home, targets);
+    if (diagnostic.context_refresh === "reused") diagnostic.context_state = "ready";
+  }
   if (!state || diagnostic.context_state !== "ready") {
     diagnostic.stage = "context";
     const explanation = { missing: "当前工作树、分支和执行者没有有效的实现依据查询记录。", expired: "当前工作树的实现依据查询已过期。",
       not_ready: "当前工作树的实现依据查询尚未返回可用的项目结构。" }[diagnostic.context_state as "missing" | "expired" | "not_ready"];
     // 详情查询不会签发实现依据，避免反复查询同一个模型或重复全仓扫描。
-    return stop("CONTEXT_QUERY_REQUIRED", `${explanation ?? ""}用当前会话在本工作树调用 project_context，传入目标 paths 并核对 implementation_context。仅索引缺失或过期才 project_scan。已查询时先核对目录、分支和执行者，模型详情查询不能代替实现依据。`);
+    return stop("CONTEXT_QUERY_REQUIRED", `${explanation ?? ""}用当前会话在本工作树调用 ${contextRequest(targets)}，传入目标 paths 并核对 implementation_context。仅索引缺失或过期才 project_scan。已查询时先核对目录、分支和执行者，模型详情查询不能代替实现依据。`);
   }
   if (!task) return stop("TASK_BINDING_REQUIRED", "本分支没有活跃任务。用 task_open 保存需求、验收和实现依据。若已明确要求处理当前合并冲突，使用 task_kind=merge_recovery，不能重复创建普通任务。");
   if (state.task_id !== task.id) {
@@ -124,7 +156,6 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   }
   const recoveryGate = await mergeRecoveryWrite(input, binding, task, pluginRoot, diagnostic, targets, analysis);
   if (recoveryGate) return stop(recoveryGate.reason, recoveryGate.instruction);
-  const validation = kind === "shell" && savedValidation(analysis.words, input, binding, task, pluginRoot);
   const plan = task.business_plans?.at(-1);
   if (!validation && !plan && await businessPlanRequired(binding, task)) {
     const snapshot = await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline);
@@ -147,10 +178,6 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
   diagnostic.stage = "target"; diagnostic.planned_count = Math.min(planned.length, 500);
   if (!planned.length) diagnostic.target_scope = "unplanned";
   if (!planned.length && !validation) return stop("WRITE_SCOPE_REQUIRED", "先用 task_update.change_items 记录本次修改位置、原因和相关验收，保留已有 ID。");
-  // 合并恢复任务中的 validation run 已由 mergeRecoveryWrite 按任务、项目和检查 ID
-  // 精确核验，不能再次被普通 shell 未知目标规则拦截。其他动态 shell 写入仍然拒绝。
-  if (targetResolution === "unknown" && !task.workspace_baseline?.merge_recovery && !validation)
-    return stop("WRITE_TARGET_UNKNOWN", "无法可靠识别 shell 写入目标。请拆成明确的单文件修改命令，或使用 apply_patch 并提供标准文件头。不能按未知目标放行。");
   if (kind === "patch" || targetResolution === "known") {
     const resolvedTargets = targets ?? [];
     diagnostic.target_count = Math.min(resolvedTargets.length, 500); diagnostic.target_scope = "unknown";
@@ -171,11 +198,24 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
     if ("denied" in result) return stop("GUIDED_REPAIR_PAUSED", result.denied);
     disabled = result.disabled; reserved = !disabled;
   }
-  if (!reserved) await store.change(binding.root, interaction, binding.branch, next => {
-    if (disabled) delete next.repair_intent;
-    next.guard_seen = true; next.basis_receipt = references.receipt;
-    if (input.tool_use_id && !next.pending_tools.includes(input.tool_use_id)) next.pending_tools.push(input.tool_use_id);
-  });
+  try {
+    if (!reserved) await store.change(binding.root, interaction, binding.branch, next => {
+      // 续用期间可能发生会话压缩、重新查询或切换任务，持锁复核身份后再登记写入。
+      if (next.generation !== state.generation || !next.context_ready || next.task_id !== task.id ||
+        next.phase !== "active" || next.last_turn !== interaction.turn_id || (next.context_task && next.context_task !== task.id) ||
+        (diagnostic.context_refresh === "reused" && (next.context_id !== state.context_id || next.context_at !== state.context_at ||
+          next.context_task !== task.id || next.repair_intent || next.repair_pending || next.repair_probe)))
+        throw new RefreshSuperseded();
+      if (disabled) delete next.repair_intent;
+      next.guard_seen = true; next.basis_receipt = references.receipt;
+      if (input.tool_use_id && !next.pending_tools.includes(input.tool_use_id)) next.pending_tools.push(input.tool_use_id);
+    });
+  } catch (error) {
+    if (!(error instanceof RefreshSuperseded)) throw error;
+    diagnostic.stage = "context"; diagnostic.context_refresh = "invalidated"; diagnostic.context_state = "not_ready";
+    return stop("CONTEXT_QUERY_REQUIRED", `复核期间参与记录已经变化。核对当前任务与会话，使用 ${contextRequest(targets)} 获取新依据。`);
+  }
+  await guardProgress(store, binding, interaction, input, diagnostic, scope());
   diagnostic.stage = "ready"; diagnostic.decision = "allow"; diagnostic.required_action = "none";
   return { output: {}, reason: "WRITE_READY", ready: true, task: task.id, coverage: targetResolution === "known" ? "observed" as const : "partial" as const };
 }
@@ -195,21 +235,22 @@ export async function observeWriteResult(input: NativeHookInput, binding: Worktr
     try { await finishRepair(input, binding, interaction, targets, repair, failed); }
     catch { return "repair_unconfirmed" as const; }
   }
-  if (failed && !repair) return "failed" as const;
   await store.change(binding.root, interaction, binding.branch, next => {
-    if (next.completed_tools.includes(input.tool_use_id!)) return;
+    // 切换任务后的迟到回调不得改动新任务计数。失败不是成功，也不能永久占用并发槽位。
+    if (next.task_id !== state.task_id || next.generation !== state.generation ||
+        !next.pending_tools.includes(input.tool_use_id!) || next.completed_tools.includes(input.tool_use_id!)) return;
     if (repair && next.repair_pending?.tool === input.tool_use_id) {
       delete next.repair_pending;
       if (next.repair_intent?.issued === repair.issued) delete next.repair_intent;
     }
-    if (failed) return;
     next.pending_tools = next.pending_tools.filter(id => id !== input.tool_use_id);
+    if (failed) { next.failed_write_at = Date.now(); return; }
     next.completed_tools = [...next.completed_tools, input.tool_use_id!].slice(-40); next.write_calls++;
   });
   return failed ? "failed" as const : true;
 }
 
-/** 宿主返回结构可能随工具变化，只有明确失败才保留 pending，未知结构按兼容路径处理。 */
+/** 宿主明确失败时保留待核对标记，未知结构按兼容路径处理。 */
 function toolResponseFailed(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const response = value as Record<string, unknown>;

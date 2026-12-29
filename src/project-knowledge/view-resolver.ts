@@ -72,7 +72,27 @@ function parseSnapshots(objects: ObjectEnvelope[]): Array<{ id: string; value: M
  */
 export function resolveKnowledgeView(input: { source_stamp: SourceStamp; snapshots: ObjectEnvelope[] }): KnowledgeView {
   const source_stamp = SourceStampSchema.parse(input.source_stamp);
-  const candidates = parseSnapshots(input.snapshots);
+  return resolveParsed(source_stamp, parseSnapshots(input.snapshots));
+}
+
+/** 每次查询只解析一次模块快照。外层拿到的是路径集合，仍须用工作树现场采集的指纹完成选择。 */
+export function prepareKnowledgeView(objects: ObjectEnvelope[]) {
+  const candidates = parseSnapshots(objects);
+  const paths = new Set<string>();
+  for (const { value } of candidates)
+    for (const group of [value.source_fingerprints, value.dependency_fingerprints, value.configuration_fingerprints])
+      for (const item of group) paths.add(item.path);
+  return {
+    paths: [...paths],
+    resolve(stamp: SourceStamp) {
+      const view = resolveParsed(SourceStampSchema.parse(stamp), candidates);
+      return { view, snapshots: new Map(candidates.map(({ id, value }) => [id, value])) };
+    },
+  };
+}
+
+/** 解析和核验入口保持分离。已解析值只在本次请求内复用。 */
+function resolveParsed(source_stamp: SourceStamp, candidates: ReturnType<typeof parseSnapshots>): KnowledgeView {
   const byModel = new Map<string, Array<{ id: string; value: ModuleSnapshot }>>();
   for (const candidate of candidates) {
     const list = byModel.get(candidate.value.model_id) ?? [];

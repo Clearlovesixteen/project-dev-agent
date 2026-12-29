@@ -21,9 +21,11 @@ export async function qualityReview(binding: WorktreeBinding, task: Task, change
   try {
     const files = new ProjectFiles(binding.root), map = await readMap(files);
     if (!map) return { state: "not_scanned", next_step: "调用 project_scan 后获取关联位置与业务场景。" };
-    const { config } = await loadConfig(files);
-    const entries = (await mapFiles(files, map)).filter(entry => !excluded(entry.path, config));
-    const knowledge = await readProjectKnowledge(binding);
+    // 完整审查同时准备索引和项目模型，仍按本工作树的排除规则筛选可见内容。
+    const [{ config }, indexedFiles, knowledge] = await Promise.all([
+      loadConfig(files), mapFiles(files, map), readProjectKnowledge(binding),
+    ]);
+    const entries = indexedFiles.filter(entry => !excluded(entry.path, config));
     const visible = knowledge.state === "unavailable" ? [] : (await readWorktreeModels(files, knowledge)).models.filter(model => modelVisible(model, config));
     const paths = [...new Set([...changed, ...task.change_items.map(item => item.target_path)])].filter(path => !excluded(path, config));
     const direct = visible.filter(model => [...model.scope, ...model.related_paths].some(path => paths.some(seed => intersects(path, seed)))
