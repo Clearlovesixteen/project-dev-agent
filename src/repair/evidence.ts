@@ -4,7 +4,10 @@ import type { Task } from "../domain/task.js";
 import { assertBaseline, type WorktreeBinding } from "../git/index.js";
 import { reviewSnapshot } from "../git/review-snapshot.js";
 import { loadConfig } from "../knowledge/config.js";
-import { businessInputsCurrent, planFingerprint } from "../quality/business-plan.js";
+import { stat } from "node:fs/promises";
+import { businessPlanIssues } from "../quality/business-plan-review.js";
+import { loadWorktreeModels } from "../project-knowledge/worktree-models.js";
+import { behaviorFiles } from "../quality/behavior-execution.js";
 import { businessBoundary } from "../quality/business-boundary.js";
 import { activeBusinessDeltas, ruleKey } from "../quality/business-plan-targets.js";
 import type { ValidationRun } from "../quality/validation-contracts.js";
@@ -37,6 +40,13 @@ function assertion(run: ValidationRun, file: string, name: string) {
     && failed[0].failure_kind === "assertion";
 }
 
+/** 运行目录按任务追加。记录小型版本标记，预留时可发现新开始或新结束的检查。 */
+export async function runGeneration(files: ProjectFiles, id: string) {
+  const info = await stat(await files.path(".project-dev/local/validation/" + id), { bigint: true });
+  requireEvidence(info.isDirectory(), "缺少验证目录。");
+  return [info.dev, info.ino, info.ctimeNs, info.mtimeNs].join("/");
+}
+
 /** 申请和真正的写入分别核对，服务只计算预计内容的摘要，不向工作树写入补丁。 */
 export async function verifyEvidence(binding: WorktreeBinding, task: Task,
   request: Pick<RepairIntent, "run_id" | "scenario_id" | "revision">, change: Change, previous?: Ledger["completed"][number]) {
@@ -50,12 +60,17 @@ export async function verifyEvidence(binding: WorktreeBinding, task: Task,
   const scenario = business?.input.scenarios.find(item => item.id === request.scenario_id);
   const check = plan?.plan.checks.find(item => item.id === scenario?.check_id);
   requireEvidence(business && plan && scenario && check && check.behavior_report === "node-test" &&
-    check.acceptance_ids.includes(scenario.acceptance_id) && business.fingerprint === planFingerprint(business)
+    check.acceptance_ids.includes(scenario.acceptance_id) && behaviorFiles(check).includes(scenario.test_file)
     && !business.input.rules.some(ref => ref.delta_id !== activeBusinessDeltas(task).find(d => ruleKey(d.input) === ruleKey(ref))?.input.id)
-    && await businessInputsCurrent(binding, task, business)
     && (await currentValidationChecks(binding, plan, task.acceptance_criteria)).size === plan.plan.checks.length,
   "先核对需求来源、业务计划和全部必需检查的版本。仅支持绑定了 Node 命名测试的业务场景。");
+  // 与完整审查复用规则和关联路径核对，但允许本轮要修复的命名断言尚未通过。
+  const focused = new Set(business.input.rules.map(rule => rule.model_id + "/" + rule.rule_id));
+  const loaded = await loadWorktreeModels(binding, files, focused);
+  const issues = await businessPlanIssues(binding, task, business, loaded.knowledge, [...loaded.models, ...loaded.reviewCandidates]);
+  requireEvidence(!issues.length, "业务计划存在未解决问题，先核对需求、规则和关联位置。");
   const snapshot = await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline);
+  const generation = await runGeneration(files, task.id);
   const { runs, unfinished, truncated } = await validationRuns(files, task.id);
   requireEvidence(!unfinished.length && !truncated && runs.length < MAX_VALIDATION_RUNS,
     "存在未归档的运行，或记录已达上限。保留记录并核对运行状况。");
@@ -64,7 +79,7 @@ export async function verifyEvidence(binding: WorktreeBinding, task: Task,
   const [last, prior] = byCheck(check.id);
   requireEvidence(last && prior && last.id === request.run_id && prior.finished_at <= last.started_at
     && prior.finished_at < last.finished_at && [last, prior].every(run =>
-      run.state === "failed" && run.strict_evidence_fingerprint === proofs?.get(check.id) && run.exit_code === 1 && !run.error && !run.signal && run.started_at <= run.finished_at
+      run.state === "failed" && run.repair_revision === task.revision && run.strict_evidence_fingerprint === proofs?.get(check.id) && run.exit_code === 1 && !run.error && !run.signal && run.started_at <= run.finished_at
       && run.repo_identity === binding.repo_identity && run.worktree_path === binding.root
       && run.plan_version === plan.version && run.behavior?.business_plan_fingerprint === business.fingerprint
       && run.command === check.command && run.cwd === check.cwd && JSON.stringify(run.args) === JSON.stringify(check.args)
@@ -76,7 +91,10 @@ export async function verifyEvidence(binding: WorktreeBinding, task: Task,
   if (previous) {
     requireEvidence(previous.failure !== failure, "原失败已经修复过，本次没有独立的新场景证据。停止自动修改，保留原场景和剩余风险。");
     const old = business.input.scenarios.find(item => hash(ruleKey(item), item.case_id, item.preserve_id) === previous.failure);
-    const verified = old && byCheck(old.check_id)[0];
+    const oldCheck = old && plan.plan.checks.find(item => item.id === old.check_id);
+    requireEvidence(old && oldCheck?.behavior_report === "node-test" && oldCheck.acceptance_ids.includes(old.acceptance_id)
+      && behaviorFiles(oldCheck).includes(old.test_file), "上一轮场景的运行范围已变化，先核对原文件及验收绑定。");
+    const verified = byCheck(old.check_id)[0];
     const matches = verified?.behavior?.cases.filter(item => item.file === old?.test_file && item.name === old?.test_name);
     requireEvidence(verified && verified.repo_identity === binding.repo_identity && verified.worktree_path === binding.root
       && verified.plan_version === plan.version && verified.behavior?.complete && verified.behavior.business_plan_fingerprint === business.fingerprint
@@ -110,6 +128,6 @@ export async function verifyEvidence(binding: WorktreeBinding, task: Task,
     && outside && outside === outsideBindings(path, after, [symbol]), "补丁无法限定在指定符号内，请人工核对。");
   return {
     check_id: check.id, patch: patchHash(change), before: digest(before), after: digest(after), snapshot: snapshot.hash,
-    evidence: hash(last), failure,
+    evidence: hash(last, generation), failure,
   };
 }

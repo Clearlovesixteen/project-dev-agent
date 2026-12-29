@@ -25,6 +25,8 @@ export const ValidationPlanRecordSchema = z.object({ plan: ValidationPlanInputSc
   version: ReviewSnapshotSchema, recorded_at: z.string().datetime({ offset: true }) }).strict();
 export const ValidationRunSchema = z.object({ schema_version: z.literal(1), id: IdSchema, task_id: IdSchema,
   strict_evidence_fingerprint: ReviewSnapshotSchema.optional(),
+  // 仅对可供辅助修复复现的运行记下当时的有效任务修订，旧失败不能倒推为有效。
+  repair_revision: z.number().int().nonnegative().optional(),
   repo_identity: z.string(), worktree_path: z.string(), plan_version: ReviewSnapshotSchema, check_id: IdSchema,
   command: z.string(), args: z.array(z.string()), cwd: z.string(),
   started_at: z.string().datetime({ offset: true }), finished_at: z.string().datetime({ offset: true }),

@@ -32,7 +32,8 @@ export function needsParticipation(tool: string, data?: Record<string, unknown>)
   if (!data) return false;
   if (tool === "project_context") return isImplementationQuery(data);
   if (tool === "task_check" || tool === "task_open") return data.phase === "active";
-  return tool === "task_update";
+  // 申请辅助修复（包括失败后建议）没有更新任务，不能借此获得本轮续接资格。
+  return tool === "task_update" && !data.guided_repair;
 }
 
 /**
@@ -116,6 +117,8 @@ export class ParticipationStore {
       }
       const taskId = typeof data.id === "string" ? data.id : typeof data.task_id === "string" ? data.task_id : undefined;
       if (tool.startsWith("task_") && taskId) {
+        // 仅在真正续接新一轮后撤掉未执行意图；在途回执保留独立记录，绝不恢复额度。
+        if (state.repair_intent && state.last_turn !== interaction.turn_id) delete state.repair_intent;
         if (state.task_id !== taskId) {
           delete state.repair_probe; delete state.repair_intent; delete state.repair_pending;
           state.basis_receipt = null; state.write_calls = 0; state.checked_calls = 0; state.check_outcome = null; state.pending_tools = []; state.completed_tools = [];

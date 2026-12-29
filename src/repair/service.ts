@@ -30,7 +30,9 @@ export async function linkRepairRequest(input: NativeHookInput, args: Record<str
   const fingerprint = stamp(args.task_id, args.expected_revision, input.turn_id,
     request.action === "cancel" ? request : { ...request, expected_revision: args.expected_revision });
   await new ParticipationStore(home).change(binding.root, actor, binding.branch, state => {
-    if (state.task_id === args.task_id) state.repair_probe = { operation_id, request: fingerprint, issued: Date.now() };
+    // 锁内检查旧状态再签发。未续接或错误任务抛出后不落盘，不能刷新 last_turn。
+    requireEvidence(state.task_id === args.task_id && state.last_turn === input.turn_id && state.phase === "active", mainOnly);
+    state.repair_probe = { operation_id, request: fingerprint, issued: Date.now() };
   });
   return operation_id;
 }
@@ -46,9 +48,8 @@ export async function guidedRepair(binding: WorktreeBinding, task: Task, request
     const files = new ProjectFiles(binding.root);
     if ((await loadConfig(files)).config.assistance?.guided_repair !== true)
       return advice("项目未启用辅助修复。请核对目标、复现条件和失败原因，保留原验证要求。");
-    const { ledger } = await readLedger(binding, task.id);
-    const saved = summary(ledger);
-    if (request.action === "status") return saved;
+    // 撤销只撤下参与状态中的意图。即使额度记录损坏也能恢复普通开发，绝不重建账本。
+    if (request.action === "status") return summary((await readLedger(binding, task.id)).ledger);
     const actor = currentInteraction();
     verifyOwner(task, actor);
     const store = new ParticipationStore(home);
@@ -56,9 +57,11 @@ export async function guidedRepair(binding: WorktreeBinding, task: Task, request
     const probe = state?.repair_probe;
     requireEvidence(probe && probe.operation_id === actor.operation_id && Date.now() - probe.issued < 60_000
       && probe.request === stamp(task.id, task.revision, actor.turn_id, request), mainOnly);
-    if (request.action === "prepare" && (ledger.pending || ledger.completed.length >= 2)) return saved;
-    let intent: RepairIntent | undefined;
+    let intent: RepairIntent | undefined, saved: ReturnType<typeof summary> | undefined;
     if (request.action === "prepare") {
+      const { ledger } = await readLedger(binding, task.id);
+      saved = summary(ledger);
+      if (ledger.pending || ledger.completed.length >= 2) return saved;
       requireEvidence(state.context_ready && state.context_at && Date.now() - state.context_at <= 30 * 60_000
         && !state.pending_tools.length && state.last_turn === actor.turn_id,
       "请先核对本轮实施依据并等待在途写入结束。");
@@ -72,7 +75,7 @@ export async function guidedRepair(binding: WorktreeBinding, task: Task, request
       requireEvidence(current.phase === "active" && current.revision === task.revision, "任务已变化，请核对最新修订。");
       if (intent) available((await readLedger(binding, task.id)).ledger, intent);
       await store.change(binding.root, actor, binding.branch, next => {
-        requireEvidence(next.task_id === task.id && next.repair_probe?.operation_id === probe.operation_id, mainOnly);
+        requireEvidence(next.task_id === task.id && next.last_turn === actor.turn_id && next.repair_probe?.operation_id === probe.operation_id, mainOnly);
         delete next.repair_probe;
         // 撤下意图不销毁原生在途回执，也不释放未核验的预留，普通写入仍可按原规则继续。
         if (!intent) { delete next.repair_intent; return; }

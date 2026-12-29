@@ -11,7 +11,7 @@ import { TaskStore } from "../storage/task-store.js";
 import type { InteractionContext } from "../workflow/interaction.js";
 import type { ParticipationStore } from "../workflow/participation.js";
 import type { RepairIntent } from "./contracts.js";
-import { Advice, hash, patchHash, requireEvidence, verifyEvidence } from "./evidence.js";
+import { Advice, hash, patchHash, requireEvidence, runGeneration, verifyEvidence } from "./evidence.js";
 import { available, readLedger } from "./ledger.js";
 import { verifyOwner } from "./service.js";
 
@@ -54,7 +54,7 @@ export async function reserveRepair(input: NativeHookInput, binding: WorktreeBin
         && !ledger.completed.some(item => item.event === event), "已有在途或重复工具调用，暂停自动修改。");
       // 锁内重读原运行，避免在锁外的来源和语法检查期间切换、删除或替换运行记录。
       const run = await readValidationRun(files, task.id, intent.run_id);
-      requireEvidence(hash(run) === intent.evidence && ledger.completed.length === before.completed.length
+      requireEvidence(hash(run, await runGeneration(files, task.id)) === intent.evidence && ledger.completed.length === before.completed.length
         && digest(await files.read(change.path, 512_000)) === intent.before, "原运行或目标已变化。");
       ledger.pending = { ...intent, event, round: ledger.completed.length ? 2 : 1 };
       await save();
@@ -83,15 +83,20 @@ function succeeded(value: unknown) {
 export async function finishRepair(input: NativeHookInput, binding: WorktreeBinding, actor: InteractionContext,
   targets: readonly string[], intent: RepairIntent, failed: boolean) {
   const { change, event } = match(input, actor, targets, intent);
-  await new TaskStore(binding.root).inspectLocked(intent.task_id, async task => {
+  // 基线和快照放在锁外读取，避免大型工作树霸占任务写锁。锁内再核对修订、事件和实际内容。
+  const tasks = new TaskStore(binding.root);
+  const previous = await tasks.load(intent.task_id);
+  verifyOwner(previous, actor);
+  await assertBaseline(binding, previous);
+  const after = await reviewSnapshot(binding, previous.baseline_head, previous.workspace_baseline);
+  await tasks.inspectLocked(intent.task_id, async task => {
     verifyOwner(task, actor);
     const { ledger, save } = await readLedger(binding, task.id);
     if (ledger.completed.some(item => item.event === event && item.patch === intent.patch)) return;
     const pending = ledger.pending;
     requireEvidence(pending && pending.event === event && pending.patch === intent.patch && pending.run_id === intent.run_id
       && task.revision === pending.revision && task.phase === "active" && (failed || succeeded(input.tool_response)), unknown);
-    await assertBaseline(binding, task);
-    const after = await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline);
+    requireEvidence(previous.revision === task.revision, unknown);
     const actual = digest(await new ProjectFiles(binding.root).read(change.path, 512_000));
     if (failed) {
       // 仅当宿主明确失败且文件与整个快照均未变化才释放预留。普通失败仍沿用原有待确认处理。

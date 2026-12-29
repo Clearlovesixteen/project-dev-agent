@@ -1,3 +1,4 @@
+import { loadConfig } from "../knowledge/config.js";
 import { spawn } from "node:child_process";
 import type { Readable } from "node:stream";
 import { randomUUID, createHash } from "node:crypto";
@@ -195,6 +196,11 @@ export async function runValidation(
     result.state === "passed" && stale
       ? "stale"
       : result.state;
+  // 失败与过期可同时出现。只有明确启用、状态核对完整且没有重叠执行时，才签发修复依据。
+  // 配置读取失败不能改变原命令的退出状态或阻止运行归档。
+  const repairable = state === "failed" && !stale && result.exit_code === 1 && check.behavior_report === "node-test"
+    && !!businessPlanFingerprint && !previous.unfinished.length
+    && await loadConfig(files).then(({ config }) => config.assistance?.guided_repair === true, () => false);
   const run = ValidationRunSchema.parse({
     schema_version: 1,
     id,
@@ -204,6 +210,7 @@ export async function runValidation(
     plan_version: plan.version,
     check_id: checkId,
     ...(evidence ? { strict_evidence_fingerprint: evidence } : {}),
+    ...(repairable ? { repair_revision: task.revision } : {}),
     command: check.command,
     args: check.args,
     cwd: check.cwd,

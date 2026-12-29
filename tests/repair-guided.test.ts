@@ -24,7 +24,7 @@ const actor = { session_id: "main-session", agent_id: "main", turn_id: "turn-1" 
 const denied = (output: Record<string, unknown>) => (output.hookSpecificOutput as { permissionDecision?: string })?.permissionDecision === "deny";
 
 /** 从真实项目准备、业务计划、验证运行到原生回执全程走正式入口。补丁由测试宿主实际写入。 */
-async function setup(t: test.TestContext, environment = false) {
+async function setup(t: test.TestContext, environment = false, unresolved = false) {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
   const root = fixture.path, home = join(fixture.root, "agent-home");
   await mkdir(home);
@@ -85,7 +85,8 @@ async function setup(t: test.TestContext, environment = false) {
     change_items: [path, testPath].map((target_path, index) => ({ id: "edit-" + index, action: "modify", target_path, requirement,
       rationale: requirement, sources: [{ kind: "code", reference: target_path }] })),
     business_plan: {
-      input_items: [{ id: "request", source_id: "input", kind: "behavior", quote: requirement, acceptance_ids }],
+      input_items: [{ id: "request", source_id: "input", kind: "behavior", quote: requirement, acceptance_ids },
+        ...(unresolved ? [{ id: "unknown", source_id: "input", kind: "unresolved", quote: requirement, acceptance_ids }] : [])],
       rules: [{ ...rule, delta_id: "new" }],
       decisions: [{ id: "implement", ...rule, binding_id: "gate", action: "modify", reason: requirement, acceptance_ids }],
       related_checks: [], supporting_changes: [{ path: testPath, reason: "新增命名场景", acceptance_ids }],
@@ -211,4 +212,62 @@ test("明确失败且快照未变时不计次，保留原写入待确认状态�
   assert.equal(status.pending, false);
   assert.equal((await s.repair(request)).state, "advice");
   assert.deepEqual(await s.pre(s.patch("ordinary", before, fixed)), {});
+});
+
+test("未续接的轮次不能借错误任务、撤销或申请回执取得写入资格", async t => {
+  const s = await setup(t);
+  const turn = { turn_id: "turn-without-resume" };
+  const wrong = await s.call("task_update", { task_id: "wrong", expected_revision: s.task.revision,
+    guided_repair: { action: "cancel" } }, turn);
+  assert.equal(wrong.outcome, "error");
+  assert.ok(denied(await s.pre({ ...turn, ...s.patch("before-resume") })));
+  assert.equal((await s.repair({ action: "cancel" }, turn)).state, "advice");
+  assert.ok(denied(await s.pre({ ...turn, ...s.patch("after-advice") })));
+  await s.call("task_check", { task_id: s.task.id, mode: "resume" }, turn);
+  assert.deepEqual(await s.pre({ ...turn, ...s.patch("resumed") }), {});
+});
+
+test("已准备后损坏账本仍可撤销，正常补丁继续，原始记录保留", async t => {
+  const s = await setup(t);
+  await s.run();
+  assert.equal((await s.repair(s.request((await s.run()).id))).state, "prepared");
+  await mkdir(join(s.root, ".project-dev/local/repairs"), { recursive: true });
+  await writeFile(s.ledger, "{");
+  assert.ok(denied(await s.pre(s.patch("damaged"))));
+  assert.equal((await s.repair({ action: "cancel" })).state, "cancelled");
+  assert.deepEqual(await s.pre(s.patch("manual")), {});
+  assert.equal(await readFile(s.ledger, "utf8"), "{");
+});
+
+test("未澄清的需求即使关联真实断言失败也只能给建议", async t => {
+  const s = await setup(t, false, true);
+  await s.run();
+  const result = await s.repair(s.request((await s.run()).id));
+  assert.equal(result.state, "advice");
+  assert.match(result.message, /业务计划/);
+  await assert.rejects(readFile(s.ledger), { code: "ENOENT" });
+});
+
+test("预留前出现新运行必须重新核对，旧意图不扣次数", async t => {
+  const s = await setup(t);
+  await s.run();
+  assert.equal((await s.repair(s.request((await s.run()).id))).state, "prepared");
+  await s.run();
+  assert.ok(denied(await s.pre(s.patch("late-run"))));
+  assert.equal((await s.status()).used, 0);
+});
+
+test("挂起再恢复不会让前一次修订的失败重新成为修复依据", async t => {
+  const s = await setup(t);
+  const first = await s.run();
+  assert.equal(first.repair_revision, s.task.revision);
+  await s.update({ phase: "suspended", suspend_reason: "等待开发者核对需求" });
+  await s.update({ phase: "active" });
+  // 代码、业务计划、命令和运行输出都没变，只有任务修订变化。
+  const latest = await s.run();
+  assert.notEqual(latest.repair_revision, first.repair_revision);
+  const result = await s.call("task_update", { task_id: s.task.id, expected_revision: latest.repair_revision,
+    guided_repair: s.request(latest.id) });
+  assert.equal((result.data as any).guided_repair.state, "advice");
+  assert.equal((await s.status()).used, 0);
 });

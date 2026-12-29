@@ -71,10 +71,11 @@ test("同名文件、标签和少见分支名称降级后仍可正常核验，�
   await writeFile(join(f.path, "HEAD"), "仅为工作区文件");
   assert.deepEqual(await bindWorktree(f.path), original);
   await withSampleGit(f.root, async git => {
-    await git(f.path, ["tag", "HEAD", f.head]);
+    // 新 Git 不再允许用 tag 命令创建 HEAD；以完整引用路径还原已有同名标签的真实仓库。
+    await git(f.path, ["update-ref", "refs/tags/HEAD", f.head]);
     assert.deepEqual(await bindWorktree(f.path), original);
     await assertBaseline(original, taskFor(original));
-    await git(f.path, ["tag", "-d", "HEAD"]);
+    await git(f.path, ["update-ref", "-d", "refs/tags/HEAD"]);
     await git(f.path, ["switch", "-c", "release/v1@qa"]);
     const unusual = await bindWorktree(f.path);
     assert.equal(unusual.branch, "release/v1@qa");
