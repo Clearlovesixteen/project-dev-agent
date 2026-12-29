@@ -10,6 +10,7 @@ type CoverageInput = {
   snapshot: string;
   execution: { checks: ExecutionCheck[]; truncated?: boolean };
   requirements: { items: { id: string; kind: string; state: string }[] };
+  strict?: { items: { acceptance_id: string; state: string }[] } | undefined;
   businessPlan: {
     state: string; scenarios?: Scenario[]; recovery?: object;
     input_items?: { kind: string; acceptance_ids: string[] }[];
@@ -55,6 +56,7 @@ function indexEvidence(input: CoverageInput) {
     if (entry.kind !== "design") for (const id of entry.acceptance_ids) businessTargets.add(id);
   const sources = new Map(input.task.requirement_sources?.map(source => [source.input.id, source.input.kind]));
   const requirements = new Map(input.requirements.items.map(item => [item.id, item]));
+  const strict = input.strict && new Map(input.strict.items.map(item => [item.acceptance_id, item.state]));
   const rules = new Set(input.staleBusiness);
   // 事后复核已由服务验证命名测试、执行断言行、快照与指纹。普通用例名称不包含这些保证。
   const receipt = input.task.business_plan_recoveries?.at(-1);
@@ -63,7 +65,7 @@ function indexEvidence(input: CoverageInput) {
     receipt?.review_snapshot === input.snapshot && recovery && "fingerprint" in recovery &&
     recovery.fingerprint === receipt.fingerprint ? receipt.scenarios : [];
   const recovered = new Map(verified.map(item => [item.acceptance_id, item]));
-  return { checks, references, cases, deltas, requirements, rules, recovered, businessTargets, sources };
+  return { checks, references, cases, deltas, requirements, rules, recovered, businessTargets, sources, strict };
 }
 
 function append<T>(map: Map<string, T[]>, key: string, item: T) {
@@ -101,7 +103,10 @@ function assess(item: AcceptanceCriterion, input: CoverageInput, index: ReturnTy
   if (verifiedCase || tests.some(t => t.state === "passed" && t.run_id)) observed.push("named_test");
   if (verifiedCase?.assertion_line) observed.push("assertion_line");
 
-  const stale = execution === "stale" || execution === "plan_stale" || requirement?.state === "source_stale"
+  // 强制验收的缺口可以排除旧证据。严格检查通过仍不能把命名测试升级为已验证的业务断言。
+  const strict = index.strict?.get(id);
+  const stale = strict === "stale_run" || strict === "run_limit_reached" || execution === "stale"
+    || execution === "plan_stale" || requirement?.state === "source_stale"
     || item.status === "checked" && (item.review_snapshot !== input.snapshot || index.rules.has(id))
     || delta === "stale";
   const incomplete = !!input.execution.truncated || !requirement || kind === "unknown"
@@ -128,7 +133,7 @@ function assess(item: AcceptanceCriterion, input: CoverageInput, index: ReturnTy
       && !index.deltas.has(id) && !index.businessTargets.has(id);
     if (!technical && !verifiedCase?.assertion_line)
       return evidence.manual ? "needs_review" : "insufficient";
-    return current ? "supported" : "unverified";
+    return current && (!item.requirement_check?.required_evidence || strict === "checked") ? "supported" : "unverified";
   }
   const result = state();
   return {

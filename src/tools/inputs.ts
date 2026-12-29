@@ -5,6 +5,7 @@ import {
   RequirementCheckSchema,
 } from "../quality/requirement-contracts.js";
 import { FeedbackReviewSchema } from "../feedback/contracts.js";
+import { GuidedRepairRequest } from "../repair/contracts.js";
 import { RelativePathSchema } from "../domain/common.js";
 import {
   BusinessCheckSchema,
@@ -60,7 +61,7 @@ export const TaskOpenInputSchema = z
           .object({
             id: IdSchema,
             description: TextSchema,
-            requirement_check: RequirementCheckSchema.optional(),
+            requirement_check: RequirementCheckSchema.optional().describe("按实际需求声明分类和来源。只有项目启用且需求明确约定时才填写 required_evidence，开启任务后承诺固定。"),
             business_check: BusinessCheckSchema.optional(),
             business_delta_check: BusinessDeltaCheckSchema.optional(),
           })
@@ -125,7 +126,7 @@ export const TaskUpdateInputSchema = z
       .array(AcceptanceCriterionSchema)
       .min(1)
       .max(100)
-      .optional(),
+      .optional().describe("回传完整验收集合。保留开任务时已约定的 requirement_check.required_evidence，不新增、移除或改写它。"),
     validations: z.array(ValidationRecordSchema).max(100).optional(),
     corrections: z.array(CorrectionSchema).max(100).optional(),
     knowledge_versions: z
@@ -146,10 +147,19 @@ export const TaskUpdateInputSchema = z
 export const TaskCheckInputSchema = z
   .object({
     task_id: IdSchema.optional(),
+    guided_repair: GuidedRepairRequest.optional(),
+    // 风险由主会话按需选择；计划、当前改动和隔离能力仍由服务自行核实。
+    counterexample_review: z.object({
+      risk: z.enum(["cross_module", "critical_write"]),
+      acceptance_ids: z.array(IdSchema).min(1).max(5).refine(ids => new Set(ids).size === ids.length),
+    }).strict().optional(),
     mode: z.enum(["resume", "review"]).default("review").describe("resume 仅核对当前任务及基线；review 完整审查并签发代码快照"),
     include_evaluation: z.boolean().default(false),
   })
-  .strict();
+  .strict().refine(input => !input.guided_repair || input.mode === "resume" && !!input.task_id,
+    "辅助修复请明确传入 task_id 和 mode=resume")
+  .refine(input => !input.counterexample_review || input.mode === "review" && !!input.task_id,
+    "反例复核须指定 task_id 并执行完整审查");
 
 export type TaskOpenInput = z.infer<typeof TaskOpenInputSchema>;
 export type TaskUpdateInput = z.infer<typeof TaskUpdateInputSchema>;

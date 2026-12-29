@@ -5,11 +5,14 @@ export default async function* behaviorReporter(events: AsyncIterable<{ type: st
     if (!["test:pass", "test:fail"].includes(event.type)) continue;
     const data = event.data;
     if (typeof data.name !== "string" || typeof data.file !== "string") continue;
-    const details = data.details as { type?: string } | undefined;
+    const details = data.details as { type?: string; error?: { failureType?: string; cause?: { code?: string } } } | undefined;
+    // 仅采用测试框架识别的断言类型。原始失败内容、断言参数和堆栈不进入报告。
+    const assertion = event.type === "test:fail" && details?.error?.failureType === "testCodeFailure"
+      && details.error.cause?.code === "ERR_ASSERTION";
     // Node 会给没有测试的文件生成通过事件，测试套件标题也会通过。两者都不能当命名场景。
     if (data.name === data.file || details?.type === "suite") continue;
     if (++count > 1000) { yield JSON.stringify({ kind: "overflow" }) + "\n"; return; }
-    yield JSON.stringify({ kind: "case", name: data.name, file: data.file,
+    yield JSON.stringify({ kind: "case", name: data.name, file: data.file, ...(assertion ? { failure_kind: "assertion" } : {}),
       state: data.skip ? "skipped" : data.todo ? "todo" : event.type === "test:pass" ? "passed" : "failed" }) + "\n";
   }
   yield JSON.stringify({ kind: "complete", count }) + "\n";

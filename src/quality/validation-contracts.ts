@@ -24,6 +24,7 @@ export const ValidationPlanRecordSchema = z.object({ plan: ValidationPlanInputSc
   source_versions: z.array(z.object({ path: RelativePathSchema, sha256: ReviewSnapshotSchema }).strict()).max(40),
   version: ReviewSnapshotSchema, recorded_at: z.string().datetime({ offset: true }) }).strict();
 export const ValidationRunSchema = z.object({ schema_version: z.literal(1), id: IdSchema, task_id: IdSchema,
+  strict_evidence_fingerprint: ReviewSnapshotSchema.optional(),
   repo_identity: z.string(), worktree_path: z.string(), plan_version: ReviewSnapshotSchema, check_id: IdSchema,
   command: z.string(), args: z.array(z.string()), cwd: z.string(),
   started_at: z.string().datetime({ offset: true }), finished_at: z.string().datetime({ offset: true }),

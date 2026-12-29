@@ -17,6 +17,7 @@ import { inspectValidationFinish, validationNextStep } from "./validation-freshn
 import { MAX_VALIDATION_RUNS, saveValidationRun, validationRuns } from "./validation-store.js";
 import { behaviorArguments, BehaviorCapture } from "./behavior-execution.js";
 import { assertEnhancedModelWrites } from "../runtime/business-model-release.js";
+import { strictCheckFingerprints } from "./strict-acceptance.js";
 
 /** 只能由 Codex 的原终端执行本 CLI 入口；MCP 查询与更新不会执行项目脚本。 */
 export async function runValidation(
@@ -56,6 +57,7 @@ export async function runValidation(
   const cwd = check.cwd === "." ? binding.root : await files.path(check.cwd);
   const args = behaviorArguments(check), behavior = check.behavior_report ? new BehaviorCapture(binding.root, check.behavior_report) : undefined;
   const businessPlanFingerprint = task.business_plans?.at(-1)?.fingerprint;
+  const evidence = task.strict_acceptance_fingerprint ? strictCheckFingerprints(task).get(checkId) : undefined;
   const snapshot = await reviewSnapshot(
       binding,
       task.baseline_head,
@@ -201,6 +203,7 @@ export async function runValidation(
     worktree_path: binding.root,
     plan_version: plan.version,
     check_id: checkId,
+    ...(evidence ? { strict_evidence_fingerprint: evidence } : {}),
     command: check.command,
     args: check.args,
     cwd: check.cwd,

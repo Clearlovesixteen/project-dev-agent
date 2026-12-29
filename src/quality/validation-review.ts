@@ -47,8 +47,9 @@ export async function validationReview(binding: WorktreeBinding, task: Task, sna
       .sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
     const exact = run && run.command === check.command && JSON.stringify(run.args) === JSON.stringify(check.args) && run.cwd === check.cwd;
     const state = !currentChecks.has(check.id) ? "plan_stale" : active || started && (!run || started.started_at >= run.started_at) ? "unfinished" : !run ? "not_run" : !exact || run.start_snapshot !== snapshot || run.end_snapshot !== snapshot ? "stale" : run.state;
-    // 只把同次完整审查已经核实的命名运行交给后续业务审查。绝不将日志附加到对外结果。
-    if (run?.behavior && state === "passed" && !truncated) selected?.set(run.id, run);
+    // 只在同次审查内复用命名运行和严格验收所需的实际命令。绝不将日志附加到对外结果。
+    if (run && (run.behavior || task.strict_acceptance_fingerprint) && state === "passed" && !truncated)
+      selected?.set(run.id, run);
     const reason = state === "stale" && run ? reviewStaleReason(run, snapshot, !!exact) : undefined;
     return { ...(reason ? { stale_reason: reason } : {}), id: check.id, description: check.description, acceptance_ids: check.acceptance_ids, state, ...(run ? { run_id: run.id, exit_code: run.exit_code,
       ...(run.plan_version !== plan.version && state === "passed" ? { execution_reused: true, source_plan_version: run.plan_version,

@@ -1,3 +1,4 @@
+import { GuidedRepairStatus, GuidedRepairUpdate } from "./repair/contracts.js";
 import { recordFeedback } from "./feedback/service.js";
 import { FeedbackInputSchema } from "./feedback/contracts.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -293,8 +294,9 @@ export function createServer(
     "task_update",
     {
       description:
-        "如更新后需立即审查，传 review_after_update:true 一次取得独立的 review。使用最新修订号更新任务，集合完整替换且保留旧 ID。business_deltas 追加规则草案，business_plan 在编码前保存需求原文、规则、关联位置和命名测试。已有实现且缺少首次计划时，在原任务单独提交 business_plan_recovery 与当前 review_snapshot。validation_plan 保存真实检查计划。修订实施依据或开工计划前，相关验收先重开为 pending。需求组和工作树归属在 task_open 时确定。同组任务关闭只更新子任务状态。复核旧完成项另传 reviewed_ids。停止用 aborted 和原因。",
+        "项目已启用辅助修复时可单独设置 guided_repair 操作意图。正常更新后如需立即审查，传 review_after_update:true 一次取得独立的 review。使用最新修订号更新任务，集合完整替换且保留旧 ID。business_deltas 追加规则草案，business_plan 在编码前保存需求原文、规则、关联位置和命名测试。已有实现且缺少首次计划时，在原任务单独提交 business_plan_recovery 与当前 review_snapshot。validation_plan 保存真实检查计划。修订实施依据或开工计划前，相关验收先重开为 pending。需求组和工作树归属在 task_open 时确定。同组任务关闭只更新子任务状态。复核旧完成项另传 reviewed_ids。停止用 aborted 和原因。",
       inputSchema: TaskUpdateInputSchema.extend({ ...taskScope,
+        guided_repair: GuidedRepairUpdate.optional(),
         review_after_update: z.boolean().optional().describe("活跃任务保存成功后附紧凑的完整检查结果。更新与检查结果分开判断，不要重复提交写入"),
       }),
       annotations: {
@@ -304,10 +306,17 @@ export function createServer(
         openWorldHint: false,
       },
     },
-    async ({ project, expected_version, response_view: _view, guidance_contract_id: _contract, implementation_basis, review_after_update, ...input }) =>
+    async ({ project, expected_version, response_view: _view, guidance_contract_id: _contract, implementation_basis, review_after_update, guided_repair, ...input }) =>
       run(project, async (binding) => {
         if (plugin) await checkRuntime(expected_version);
         const service = new TaskService(binding);
+        // 修复意图有本地副作用，不能挂在只读工具上，也不能与真实任务更新混交。
+        if (guided_repair) {
+          if (implementation_basis || review_after_update || Object.keys(input).some(key => !["task_id", "expected_revision"].includes(key)))
+            throw new AppError("INVALID_INPUT", "辅助修复须单独提交，不能同时改写任务或要求更新后审查。");
+          const action = guided_repair.action === "prepare" ? { ...guided_repair, expected_revision: input.expected_revision } : guided_repair;
+          return service.check({ mode: "resume", task_id: input.task_id, guided_repair: action }, plugin?.home, input.expected_revision);
+        }
         const saved = await service.update(implementation_basis ? { ...input, implementation_basis: await completeBasis(binding, implementation_basis) } : input, _view === "compact");
         return review_after_update ? withUpdateReview(saved, task_id => service.check({ task_id })) : saved;
       }),
@@ -316,8 +325,9 @@ export function createServer(
     "task_check",
     {
       description:
-        "继续开发用 mode:'resume' 恢复任务归属与修订号。收尾时省略 mode 执行完整检查，返回 Git 差异、关联范围、实现依据、业务规则和真实验证记录。已有同修订且状态未变的更新后审查时直接使用。按 recovery_actions 处理阻塞，quality.acceptance_coverage 只提示证据缺口。保留 review_snapshot 后实际核验，再用 task_update 保存。",
+        "继续开发用 mode:'resume' 恢复任务归属与修订号。收尾时省略 mode 执行完整检查，返回 Git 差异、关联范围、实现依据、业务规则和真实验证记录。已有同修订且状态未变的更新后审查时直接使用。按 recovery_actions 处理阻塞，quality.acceptance_coverage 只提示证据缺口。高风险跨模块或关键写入可显式请求 counterexample_review，仅供排查。保留 review_snapshot 后实际核验，再用 task_update 保存。",
       inputSchema: TaskCheckInputSchema.safeExtend({ ...scope,
+        guided_repair: GuidedRepairStatus.optional(),
         response_view: z.enum(["compact", "full"]).optional().describe("compact 执行同等检查，返回阻塞项、缺失场景和验证记录。默认 full 包含历史任务"),
       }),
       annotations: {
@@ -328,7 +338,7 @@ export function createServer(
       },
     },
     async ({ project, response_view: _view, ...input }) =>
-      run(project, (binding) => new TaskService(binding).check(input)),
+      run(project, (binding) => new TaskService(binding).check(input, plugin?.home)),
   );
   // 确认知识、历史习惯和模块理解均可供检索，但各自的生效状态由返回数据区分。
   server.registerTool(
@@ -456,7 +466,7 @@ export function createServer(
     "project_context",
     {
       description:
-        "paths 最多 30 条，按关联范围分批。开发先传 view:'compact' 读相关业务规则、已有实现和规范，再直接核对命中源码。同一需求可复用有效依据。按需以 code_locations 查询声明和引用，以 model_id、model_revision、rule_ids 读规则详情。needs_rescan 刷新索引，needs_review 局部核对。",
+        "paths 最多 30 条，按关联范围分批。开发先传 view:'compact' 读相关业务规则、已有实现和规范，再直接核对命中源码。同一需求可复用有效依据。按需用 feature_map:true 查询功能入口和测试线索，以 code_locations 查询声明和引用，以 model_id、model_revision、rule_ids 读规则详情。needs_rescan 刷新索引，needs_review 局部核对。",
       inputSchema: ContextInput.safeExtend(scope),
       annotations: {
         readOnlyHint: true,

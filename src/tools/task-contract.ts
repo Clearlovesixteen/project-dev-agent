@@ -97,6 +97,8 @@ export class TaskInputFailures {
     const code = duplicate ? "TASK_INPUT_RETRY_STOPPED" : "TASK_INPUT_INVALID";
     const hint = fields.some(field => field.startsWith("implementation_basis"))
       ? "每条引用提交 id、仓库相对 path 和已读原文 quote，必要时补行号；每项决策提交 id、constraint、implementation、reference_ids 和已有 acceptance_id。旧版 reason/decision 无法推导真实引用或验收。"
+      : fields.some(field => field.includes("required_evidence"))
+      ? "技术项可约定 command，命名场景用 named_test，两类均需填写 check_id。人工视觉核验用 manual。已有承诺须原样保留。"
       : "读取当前工具契约，核对所列字段和允许的值。";
     const compact = compactGuidance(input);
     const issues = compact ? wireReferenceIssues(error, input) : [];

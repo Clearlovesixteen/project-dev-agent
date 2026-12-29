@@ -129,7 +129,13 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     }
     // 本插件 MCP 仍负责自己的范围和修订号校验；仅补原生身份，不让初始化被门禁自身阻塞。
     if (input.hook_event_name === "PreToolUse" && ownTool) {
-      const requested = toolArguments(input)?.project;
+      const args = toolArguments(input), requested = args?.project;
+      // 只为显式修复申请关联一次性宿主凭据，普通工具沿用原路径。
+      if (ownTool === "task_update" && args?.guided_repair && runtime.config) {
+        const { linkRepairRequest } = await import("../repair/service.js");
+        const id = await linkRepairRequest(input, args, interaction, settings.home).catch(() => undefined);
+        if (id) interaction.operation_id = id;
+      }
       const output = nativeToolIdentity(input, typeof requested === "string" ? requested : input.cwd, interaction) ?? {};
       const denied = (output.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision === "deny";
       diagnostic.stage = "owner"; diagnostic.decision = denied ? "deny" : "allow"; diagnostic.required_action = denied ? "review_runtime" : "none";
@@ -206,7 +212,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     if (input.hook_event_name === "PostToolUse") {
       stage = "guard";
       const observed = await observeWriteResult(input, binding, interaction, settings.home, targets, analysis);
-      const failed = observed === "failed";
+      const failed = observed === "failed" || observed === "repair_unconfirmed";
       diagnostic.stage = "ready"; diagnostic.decision = observed === false || failed ? "degraded" : "allow"; diagnostic.required_action = observed === false || failed ? "review_runtime" : observed ? "check_task" : "none";
       if (observed === undefined) {
         await record("hook.finished", { ...event, project, reason: "PLUGIN_INPUT_STAGING_COMPLETED", duration: performance.now() - started }); return await complete({});
@@ -214,7 +220,9 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
       await record("participation.checked", { ...event, project, outcome: observed === true ? "ok" : "degraded",
         reason: failed ? "WRITE_TOOL_FAILED" : observed === true ? "WRITE_TOOL_COMPLETED" : "WRITE_GUARD_NOT_OBSERVED", attributes: { ...event.attributes, coverage: "partial" } });
       await record("hook.finished", { ...event, project, outcome: observed === true ? "ok" : "degraded", reason: failed ? "WRITE_TOOL_FAILED" : "POST_WRITE_CHECK_COMPLETED", duration: performance.now() - started });
-      return await complete(observed === true ? {} : { systemMessage: failed
+      return await complete(observed === true ? {} : { systemMessage: observed === "repair_unconfirmed"
+        ? "Project Dev Agent：原生修复回执与预期变更无法核对，保留预留并暂停自动修改。请核对写入结果和 task_check 的修复状态。"
+        : failed
         ? "Project Dev Agent：修改工具明确返回失败，当前修改仍保留为待确认状态。先读取错误并修复或撤销，再 task_check，不能把失败调用记为已完成。"
         : "Project Dev Agent：检测到修改工具返回，但未匹配到修改前检查记录。先核对钩子信任与本轮任务，再 task_check；本轮不能记为防护完整。" });
     }

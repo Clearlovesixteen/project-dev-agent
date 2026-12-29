@@ -61,9 +61,10 @@ test('详情保持可读', () => assert.equal(detail(), 'details'));
 `;
 }
 
-for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "changed", "recovery", "recovery-sdd"] as const) test(`${mode.toUpperCase()} 贯通原文、范围、真实场景和模型回写`, async t => interactionStorage.run({ session_id: "business-flow-owner" }, async () => {
+for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "changed", "recovery", "recovery-sdd", "strict", "strict-recovery"] as const) test(`${mode.toUpperCase()} 贯通原文、范围、真实场景和模型回写`, async t => interactionStorage.run({ session_id: "business-flow-owner" }, async () => {
   const fixture = await createGitFixture(); t.after(fixture.cleanup);
-  const recovering = mode === "recovery" || mode === "recovery-sdd";
+  const strict = mode === "strict" || mode === "strict-recovery";
+  const recovering = mode === "recovery" || mode === "recovery-sdd" || mode === "strict-recovery";
   const input = (mode === "sdd" || mode === "partial" || mode === "recovery-sdd") ? "sdd" : "prd";
   let root = fixture.path;
   if (mode === "deleted") {
@@ -102,11 +103,13 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
   const specFile = `.project-dev/local/requirements/purchase-${input}.txt`;
   const spec = `${requestQuote}\n${preserveQuote}\n${existing ? "沿用采购列表已有权限函数。废止旧同步失败场景。\n" : ""}`;
   await put(specFile, spec);
+  if (strict) await put(".project-dev/project.yaml", "schema_version: 1\nassistance:\n  strict_acceptance: true\n");
   const { validation_plan, ...open } = await withImplementationBasis(binding.root, {
     requirement: `按附件 ${input.toUpperCase()} 落地采购申请同步功能`, business_model_policy: 1,
     scope_paths: ["src", "test"], spec_input: { kind: input, source_ids: ["spec"] },
     requirement_sources: [{ id: "spec", kind: "document", path: specFile, quote: requestQuote }],
-    acceptance_criteria: criteriaIds.map(id => ({ id, description: `核对 ${id}`, requirement_check: { kind: "business", source_ids: ["spec"] } })),
+    acceptance_criteria: criteriaIds.map(id => ({ id, description: `核对 ${id}`, requirement_check: { kind: "business", source_ids: ["spec"],
+      ...(strict ? { required_evidence: { kind: "named_test", check_id: "scenarios" } } : {}) } })),
   });
   // 复现旧任务的实际输入，明确有业务变化，但调用方没有传可选的策略标记。
   const { business_model_policy: _policy, ...unflagged } = open;
@@ -189,6 +192,7 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
     const submit = (expected: string, value = recovery, snapshot = token) => update({ review_snapshot: snapshot, business_plan_recovery: value }, expected);
     await submit("REVIEW_SNAPSHOT_CHANGED", recovery, "a".repeat(64));
     await submit("BUSINESS_RECOVERY_EVIDENCE_REQUIRED");
+    if (strict) assert.equal((await quality()).strict_acceptance.items[0].state, "check_required");
     await update({ validation_plan: { checks: [{ ...check, behavior_report: "node-test" }] } });
     const named = await runValidation(binding, task.id, check.id);
     assert.equal(named.outcome, "ok");
@@ -218,6 +222,7 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
     await submit("ok");
     assert.equal(task.business_plan_recoveries!.length, 1);
     assert.equal((await quality()).business_plan.state, "checked");
+    if (strict) assert.equal((await quality()).strict_acceptance.state, "checked");
     await put(policyFile, implementation + "// 入证后代码再次变化\n");
     assert.notEqual((await quality()).business_plan.state, "checked");
     await put(policyFile, implementation);
@@ -311,6 +316,8 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
   assert.ok(reviewWithSkipped.recovery_actions.some((item:any) => item.action === "review_business_scenarios"));
   assert.ok(!reviewWithSkipped.recovery_actions.some((item:any) => item.action === "record_business_plan"));
   assert.equal(pending.scenarios[0].state, "skipped", JSON.stringify(pending));
+  if (strict) assert.equal(reviewWithSkipped.quality.strict_acceptance.items[0].state, "named_test_required");
+  if (strict) assert.equal(reviewWithSkipped.quality.strict_acceptance.items[1].state, "review_required");
   assert.equal((await service.applyBusiness({ task_id: task.id, expected_revision: task.revision, delta_id: deltaId, sources: [code("fresh", newPolicy)] })).code,
     "BUSINESS_PLAN_INCOMPLETE");
   await put(testFile, tests(existing));
@@ -359,6 +366,12 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
     sources: [code("fresh", actual), code("fresh-detail", actual, 2)] };
   const published = await service.applyBusiness(publication);
   assert.equal(published.outcome, "ok", JSON.stringify([published, (await quality()).business_plan]));
+  if (strict) {
+    const result = await quality();
+    assert.equal(result.strict_acceptance.state, "checked");
+    assert.equal(result.strict_acceptance.total, acceptance.length);
+    assert.equal(result.acceptance_coverage.supported, 0, "命名测试通过不得宣称已完整验证业务断言");
+  }
   const [model] = await models(files);
   assert.equal(model?.schema_version, 3);
   assert.equal(model?.revision, existing ? 2 : 1);

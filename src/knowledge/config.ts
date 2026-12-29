@@ -9,6 +9,12 @@ export const ProjectConfigSchema = z.object({
   knowledge_dir: RelativePathSchema.default(".project-dev/knowledge").refine((path) =>
     !path.split("/").some((part) => [".git", "node_modules", "local"].includes(part)) && !/[\*?\[\]]/.test(path),
     "请指定具体的共享知识目录，避开 Git 内部目录、node_modules 和本地状态目录"),
+  // 三项均需项目明确选择，旧项目保持原有行为，不将选择写进默认配置。
+  assistance: z.object({
+    guided_repair: z.boolean().optional(),
+    strict_acceptance: z.boolean().optional(),
+    independent_review: z.boolean().optional(),
+  }).strict().optional(),
   modules: z.array(z.object({ name: TextSchema, paths: z.array(RelativePathSchema).min(1).max(50) }).strict()).max(100).default([]),
   // 发布包运行资产由源码构建生成，不属于业务源码，也不应参与业务模型和复用审查。
   exclude_paths: z.array(RelativePathSchema).max(100).default(["node_modules", "dist", ".project-dev/local", "plugins/*/runtime"]),

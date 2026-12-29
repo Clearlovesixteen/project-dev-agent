@@ -337,4 +337,5 @@ export async function assertRequirementReview(
       "BUSINESS_ASSESSMENT_REQUIRED",
       "先明确业务规则影响；变化时绑定模型、业务草案与场景，不改变业务也保留具体判断原因",
     );
+  return requirements;
 }

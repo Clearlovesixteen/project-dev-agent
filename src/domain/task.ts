@@ -3,6 +3,7 @@ import {
   BusinessAssessmentSchema,
   RequirementSourceRecord,
   RequirementCheckSchema,
+  strictAcceptanceFingerprint,
 } from "../quality/requirement-contracts.js";
 import { FeedbackReviewSchema } from "../feedback/contracts.js";
 import { WorkspaceBaselineSchema } from "./workspace-baseline.js";
@@ -173,6 +174,7 @@ export const TaskSchema = z
     scope_paths: z.array(RelativePathSchema).max(30).optional(),
     feedback_policy: z.literal(1).optional(),
     development_policy: z.literal(1).optional(),
+    strict_acceptance_fingerprint: ReviewSnapshotSchema.optional(),
     acceptance_revisions:z.array(AcceptanceRevisionRecord).max(50).optional(),
     requirement_sources: z.array(RequirementSourceRecord).max(100).optional(),
     business_assessment: BusinessAssessmentSchema.optional(),
@@ -207,6 +209,9 @@ export const TaskSchema = z
   })
   .strict()
   .superRefine((task, ctx) => {
+    if (task.strict_acceptance_fingerprint !== strictAcceptanceFingerprint(task.acceptance_criteria)
+        || task.strict_acceptance_fingerprint && (!task.development_policy || !task.validation_policy))
+      ctx.addIssue({ code: "custom", path: ["acceptance_criteria"], message: "已约定的强制验收条件与任务记录不一致" });
     if (task.baseline_head === null && (!task.workspace_baseline || task.workspace_baseline.merge_recovery))
       ctx.addIssue({ code: "custom", path: ["workspace_baseline"], message: "无提交任务必须保留完整的工作区初始快照，且不能作为合并恢复任务" });
     if (!!task.operation_key !== !!task.operation_fingerprint || task.operation_key && !task.owner)

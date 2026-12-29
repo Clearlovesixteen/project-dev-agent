@@ -36,6 +36,7 @@ const IMMUTABLE_FIELDS = [
   "scope_paths",
   "feedback_policy",
   "development_policy",
+  "strict_acceptance_fingerprint",
   "business_model_policy",
   "requirement_group_id",
   "parent_task_id",
@@ -278,6 +279,11 @@ export class TaskStore {
     // 索引属于可重建的性能缓存，写入失败不能影响任务读取结果。
     await this.writeActiveIndex(paths, activeBranches).catch(() => {});
     return active;
+  }
+
+  /** 在任务原锁内核对附属记录。禁止在回调中再次修改任务，任务本身及修订号均保持原样。 */
+  async inspectLocked<T>(id: string, operation: (current: Task) => Promise<T>): Promise<T> {
+    return this.withLock(async () => operation(await this.load(id)));
   }
 
   async update(

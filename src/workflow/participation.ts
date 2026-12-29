@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RepairIntent, RepairProbe } from "../repair/contracts.js";
 import { randomUUID } from "node:crypto";
 import { RuntimeSettings, runtimeFiles } from "../runtime/config.js";
 import { DiagnosticWriter } from "../observability/writer.js";
@@ -17,6 +18,8 @@ const State = z.object({
   basis_receipt: z.string().regex(/^[a-f0-9]{64}$/).nullable().default(null),
   context_ready: z.boolean(), context_turn: z.string().nullable(), task_id: z.string().nullable(), phase: z.string().nullable(),
   write_calls: z.number().int().nonnegative(), checked_calls: z.number().int().nonnegative(),
+  repair_probe: RepairProbe.optional(), repair_intent: RepairIntent.optional(),
+  repair_pending: z.object({ tool: z.string().min(1).max(300), intent: RepairIntent }).strict().optional(),
   check_outcome: z.enum(["ok", "incomplete"]).nullable(),
   pending_tools: z.array(z.string().max(300)).max(40), completed_tools: z.array(z.string().max(300)).max(40), last_turn: z.string().nullable(),
 }).strict();
@@ -114,6 +117,7 @@ export class ParticipationStore {
       const taskId = typeof data.id === "string" ? data.id : typeof data.task_id === "string" ? data.task_id : undefined;
       if (tool.startsWith("task_") && taskId) {
         if (state.task_id !== taskId) {
+          delete state.repair_probe; delete state.repair_intent; delete state.repair_pending;
           state.basis_receipt = null; state.write_calls = 0; state.checked_calls = 0; state.check_outcome = null; state.pending_tools = []; state.completed_tools = [];
           // 新任务不能直接借用上一需求的查询记录。恢复同一任务仍按时间和本轮复核处理。
           if (state.context_turn !== interaction.turn_id) state.context_ready = false;

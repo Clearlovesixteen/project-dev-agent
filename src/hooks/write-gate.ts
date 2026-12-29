@@ -164,7 +164,15 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
     }
     diagnostic.target_scope = "within";
   }
-  await store.change(binding.root, interaction, binding.branch, next => {
+  let disabled = false, reserved = false;
+  if (state.repair_intent && kind === "patch") {
+    const { reserveRepair } = await import("../repair/hooks.js");
+    const result = await reserveRepair(input, binding, interaction, targets, task, state.repair_intent, store, references.receipt);
+    if ("denied" in result) return stop("GUIDED_REPAIR_PAUSED", result.denied);
+    disabled = result.disabled; reserved = !disabled;
+  }
+  if (!reserved) await store.change(binding.root, interaction, binding.branch, next => {
+    if (disabled) delete next.repair_intent;
     next.guard_seen = true; next.basis_receipt = references.receipt;
     if (input.tool_use_id && !next.pending_tools.includes(input.tool_use_id)) next.pending_tools.push(input.tool_use_id);
   });
@@ -180,13 +188,25 @@ export async function observeWriteResult(input: NativeHookInput, binding: Worktr
   if (!state || state.branch !== binding.branch) return false;
   if (state.completed_tools.includes(input.tool_use_id)) return true;
   if (!state.pending_tools.includes(input.tool_use_id)) return false;
-  if (toolResponseFailed(input.tool_response)) return "failed" as const;
+  const failed = toolResponseFailed(input.tool_response);
+  const repair = state.repair_pending?.tool === input.tool_use_id ? state.repair_pending.intent : undefined;
+  if (repair) {
+    const { finishRepair } = await import("../repair/hooks.js");
+    try { await finishRepair(input, binding, interaction, targets, repair, failed); }
+    catch { return "repair_unconfirmed" as const; }
+  }
+  if (failed && !repair) return "failed" as const;
   await store.change(binding.root, interaction, binding.branch, next => {
     if (next.completed_tools.includes(input.tool_use_id!)) return;
+    if (repair && next.repair_pending?.tool === input.tool_use_id) {
+      delete next.repair_pending;
+      if (next.repair_intent?.issued === repair.issued) delete next.repair_intent;
+    }
+    if (failed) return;
     next.pending_tools = next.pending_tools.filter(id => id !== input.tool_use_id);
     next.completed_tools = [...next.completed_tools, input.tool_use_id!].slice(-40); next.write_calls++;
   });
-  return true;
+  return failed ? "failed" as const : true;
 }
 
 /** 宿主返回结构可能随工具变化，只有明确失败才保留 pending，未知结构按兼容路径处理。 */

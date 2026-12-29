@@ -1,4 +1,9 @@
+import { guidedRepair } from "./repair/service.js";
+import { reviewCounterexamples } from "./review/counterexamples.js";
 import { acceptanceCoverage } from "./quality/acceptance-coverage.js";
+import { strictAcceptanceFingerprint } from "./quality/requirement-contracts.js";
+import { assertStrictAcceptance, strictAcceptanceBlocker, strictAcceptanceReview } from "./quality/strict-acceptance.js";
+import { loadConfig } from "./knowledge/config.js";
 import { validationGuidance } from "./quality/validation-guidance.js";
 import type { ValidationRun } from "./quality/validation-contracts.js";
 import { prepareRequirementUpdate } from "./quality/requirement-update.js";
@@ -434,6 +439,10 @@ export class TaskService {
           };
         }
       }
+      // 幂等重放沿用原任务。只有首次显式声明时才读取项目策略，之后的配置变动不能降低已约定标准。
+      const strict = strictAcceptanceFingerprint(request.acceptance_criteria);
+      if (strict && (await loadConfig(new ProjectFiles(current.root))).config.assistance?.strict_acceptance !== true)
+        throw new AppError("STRICT_ACCEPTANCE_DISABLED", "项目尚未启用 assistance.strict_acceptance，请核对项目授权后再登记强制验收承诺。");
       const recovery = request.task_kind === "merge_recovery" ? await captureMergeRecovery(current, request.resolution_source) : undefined;
       if (recovery && request.scope_paths?.some(path => !recovery.conflicts.some(item => item.path === path)))
         throw new AppError("MERGE_RECOVERY_SCOPE", "恢复任务范围只能包含当前 merge 的原冲突文件，不接管其他改动");
@@ -522,6 +531,7 @@ export class TaskService {
           ...(request.evaluation ? { evaluation: request.evaluation } : {}),
           implementation_baseline: await captureImplementationBaseline(current),
           development_policy: 1,
+          ...(strict ? { strict_acceptance_fingerprint: strict } : {}),
           requirement_sources: requirementSources,
           ...(request.business_assessment
             ? { business_assessment: request.business_assessment }
@@ -712,6 +722,8 @@ export class TaskService {
               );
             }
           }
+          if (request.acceptance_criteria && strictAcceptanceFingerprint(request.acceptance_criteria) !== current.strict_acceptance_fingerprint)
+            throw new AppError("STRICT_ACCEPTANCE_IMMUTABLE", "仅能在新任务创建时声明证据要求。请保留原验收分类、required_evidence 和约定的检查 ID。");
           const snapshot =
             request.phase === "aborted"
               ? undefined
@@ -971,17 +983,21 @@ export class TaskService {
                 error instanceof Error ? error.message : String(error),
               );
             }
-            const execution = await validationReview(this.binding, next, snapshot.hash, snapshot.paths);
+            const selected = next.strict_acceptance_fingerprint ? new Map<string, ValidationRun>() : undefined;
+            const execution = await validationReview(this.binding, next, snapshot.hash, snapshot.paths, selected);
             assertValidationReview(execution);
-            const business = await businessPlanReview(this.binding, next, snapshot.hash, snapshot.paths, execution);
+            const business = await businessPlanReview(this.binding, next, snapshot.hash, snapshot.paths, execution, selected);
             assertBusinessPlan(business);
             await assertFeedback(this.binding, next, snapshot.hash);
-            await assertRequirementReview(this.binding, next);
+            const requirements = await assertRequirementReview(this.binding, next);
+            const strict = strictAcceptanceReview(next, snapshot.hash, execution, business, requirements, selected);
+            assertStrictAcceptance(strict);
             verifiedReviewSnapshot = snapshot.hash;
             if (includeClosureReceipt && guidanceEnabled()) closureReceipt = {
               version: VERSION, review_snapshot: snapshot.hash, repository: this.binding.repo_identity, worktree: this.binding.root,
               branch: this.binding.branch, validation_state: execution.state,
               plan_version: execution.plan_version, business_plan_state: business.state,
+              ...(strict ? { strict_acceptance: { state: strict.state, total: strict.total } } : {}),
               ...(business.state === "checked" && "recovery" in business && business.recovery ? { business_plan_recovery: business.recovery } : {}),
               checks: execution.checks.map(check => ({ id: check.id, state: check.state, run_id: check.run_id })),
             };
@@ -1049,7 +1065,7 @@ export class TaskService {
   }
 
   /** 只读核对任务与当前差异；返回完整记录，供新对话恢复或定位未完成项。 */
-  async check(input: unknown): Promise<ToolResult> {
+  async check(input: unknown, home?: string, repairRevision?: number): Promise<ToolResult> {
     return this.execute(async () => {
       const request = TaskCheckInputSchema.parse(input);
       const task = request.task_id
@@ -1071,7 +1087,9 @@ export class TaskService {
         throw new AppError("TASK_BINDING_MISMATCH", "该任务属于其他仓库");
       // 续接只确认任务、归属与当前基线；冲突恢复任务允许仍存在已登记的冲突。
       // 此路径不签发快照、不改变已验收计数，终端验证和交付仍需完整审查。
-      const writeback = task.phase === "closed" ? await recoverModelVerification(this.binding, task.id) : [];
+      // 复核请求不能消费旧任务的待写回回执，也不替普通查询推进恢复状态。
+      const writeback = task.phase === "closed" && !request.counterexample_review && !request.guided_repair
+        ? await recoverModelVerification(this.binding, task.id) : [];
       if (request.mode === "resume") {
         if (request.include_evaluation) throw new AppError("INVALID_INPUT", "项目评估应使用 review 模式");
         if (task.phase !== "active") return {
@@ -1079,7 +1097,14 @@ export class TaskService {
           diagnostics: [{ code: "TASK_INACTIVE", message: "此任务已结束或挂起，不能在本轮直接续接。" }, ...writeback],
         };
         await assertBaseline(this.binding, task);
+        // 查询不预留修复额度。对外的预留、撤销必须走 task_update，并在任务锁内再次匹配修订。
+        if (request.guided_repair && request.guided_repair.action !== "status") {
+          assertTaskOwner(task);
+          if (repairRevision !== undefined && task.revision !== repairRevision)
+            throw new AppError("REVISION_CONFLICT", "任务修订已变化，请读取最新任务再决定是否修复。");
+        }
         return { outcome: "ok", code: "TASK_CONTINUATION_READY", data: {
+          ...(request.guided_repair ? { guided_repair: await guidedRepair(this.binding, task, request.guided_repair, home) } : {}),
           mode: "resume", task_id, revision: task.revision, phase: task.phase, requirement: task.requirement, ...collaboration,
           task_kind: task.workspace_baseline?.merge_recovery ? "merge_recovery" : "development",
           planned_paths: task.change_items.filter(item => item.action === "modify").map(item => item.target_path),
@@ -1189,7 +1214,10 @@ export class TaskService {
       // 命令通过只证明执行结果。业务绑定是否有效与关闭门禁使用同一份逐项核对逻辑。
       const checks = "business_checks" in quality ? quality.business_checks : undefined;
       const staleBusiness = unverifiedBusinessChecks(task, snapshot, checks).filter(id => !acceptance.includes(id));
+      const strict = strictAcceptanceReview(task, snapshot, execution, businessPlan, requirements, selectedRuns, staleBusiness);
+      const strictBlocker = strictAcceptanceBlocker(strict);
       const reviewed =
+        !strictBlocker &&
         staleBusiness.length === 0 &&
         (!requirements.required || requirements.state === "checked") &&
         (!business_assessment.required ||
@@ -1250,7 +1278,7 @@ export class TaskService {
           executionCode ??
           deltaCode ??
           policyCode ??
-          (staleBusiness.length ? "BUSINESS_CHECK_STALE" : "REVIEW_INCOMPLETE");
+          (staleBusiness.length ? "BUSINESS_CHECK_STALE" : strictBlocker?.code ?? "REVIEW_INCOMPLETE");
       const blockers = reviewed ? [] : reviewBlockers({
         staleBusiness, missingScenarios: checks?.pending_adopted_ids ?? [],
         outdated,
@@ -1262,12 +1290,14 @@ export class TaskService {
         policyCodes, missingChangeItems: task.change_items.length === 0,
         pending, acceptance, validations, unexpected, nextActions,
       });
+      if (strictBlocker) blockers.push(strictBlocker);
       const recoveryActions = blockers.filter(item => !item.details?.blocked_by).map(({ code, stage, action, tool, message, details }) => ({
         code, stage, action, ...(tool ? { tool } : {}), instruction: message, ...(details ? { details } : {}),
       }));
-      const retryState = reviewRetryState(this.binding.root, task_id, snapshot, blockers, task.revision, execution);
+      // 显式反例复核不增加“无效重试”次数。
+      const retryState = request.counterexample_review ? { repeated: false, count: 0 } : reviewRetryState(this.binding.root, task_id, snapshot, blockers, task.revision, execution);
       // 判定与恢复动作均已确定。证据摘要仅解释缺口，不参与审查、关闭或发布判断。
-      const coverage = acceptanceCoverage({ task, snapshot, execution, businessPlan, businessDelta, requirements, staleBusiness, checks });
+      const coverage = acceptanceCoverage({ task, snapshot, execution, businessPlan, businessDelta, requirements, staleBusiness, checks, strict });
       return {
         outcome: reviewed ? "ok" : "incomplete",
         code: checkCode,
@@ -1299,6 +1329,11 @@ export class TaskService {
           quality: {
             ...quality,
             acceptance_coverage: coverage,
+            // 显式请求才启动复核，复用已有快照和核验结果，不参与阻塞或验收结论。
+            ...(request.counterexample_review ? { counterexample_review: await reviewCounterexamples(
+              this.binding.root, task, changed, snapshot, coverage, request.counterexample_review,
+            ) } : {}),
+            ...(strict ? { strict_acceptance: strict } : {}),
             reuse,
             implementation,
             execution,
