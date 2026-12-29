@@ -71,7 +71,7 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </header>
 <main class="page" id="main">
 <section class="hero" id="top" aria-labelledby="title">
-<div class="eyebrow">研发团队沟通 · 2026.12.15</div>
+<div class="eyebrow">研发团队沟通 · 2026.12.29</div>
 <div class="hero-grid">
 <div>
 <h1 id="title">让 AI 的开发，<br>接上<em>项目的上下文。</em>
@@ -91,7 +91,7 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </div>
 <div>
 <dt>当前阶段</dt>
-<dd>v0.16.7 · 项目级业务模型、修改范围与任务验收</dd>
+<dd>v0.17.0 · 项目级业务模型、修改范围与任务验收</dd>
 </div>
 </dl>
 </aside>
@@ -717,7 +717,7 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </div>
 <p class="intro-note">维护者从自己的 D1 查询导出元数据，可用现有 <code>insights</code> 命令生成私用报告。报告提供近期调用链，标出疑似重复拒绝、接入范围异常和冲突恢复循环；同一次调用去重，跨项目不混串。它们是待核对线索，保护性拒绝也可能正确生效。原始命令或错误正文仍需另行授权，本版不自动附加上传。</p>
 <aside class="policy-note">
-<b>运行诊断 · v0.16.7</b>
+<b>运行诊断 · v0.17.0</b>
 <p>新安装首次运行 MCP 或已信任钩子时，默认开启本地和远程诊断；安装说明告知采集范围，可随时关闭。所有安装共用维护者的接收端，已关闭上传的选择继续生效。查看插件状态时可以核对待上传数量和统计是否完整，查询本身不会触发上报。</p>
 <code>$project-dev-setup 关闭远程诊断上报</code>
 </aside>
@@ -955,8 +955,12 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 </div>
 <div class="proof-note">
 <div class="proof">
-<b>v0.16.7 的验收变化</b>
-<p>已采用规则的全部场景都参与核对，事后复核会列出缺口。只补充业务场景绑定时，插件核对任务、工作树、代码快照、命令、配置来源与验收定义，全部匹配才复用运行记录。新增绑定仍要逐项复核。</p>
+<b>v0.17.0 怎样减少重复工作</b>
+<p>查页面时可直接定位功能入口和现有用例。续接任务只读取必要信息，完整审查按验收项列出运行结果和证据缺口。验证过期时，先区分代码、计划和执行环境的变化。</p>
+</div>
+<div class="proof">
+<b>项目可单独开启的能力</b>
+<p>已复现的断言失败可由主会话做最多两轮精确修复。新任务可事先约定必需证据。高风险改动可请求独立规则复核，环境不支持隔离时交回主会话自审。三项均默认关闭。</p>
 </div>
 <div class="proof">
 <b>仍需要团队验证的效果</b>
@@ -998,8 +1002,8 @@ nav{gap:17px}.business-summary-link{display:inline-flex;gap:7px;color:var(--gree
 <a class="repo" href="https://github.com/Clearlovesixteen/project-dev-agent" target="_blank" rel="noopener noreferrer">GitHub · Project Dev Agent ↗</a>
 </div>
 <footer class="footer">
-<span>团队介绍 · 基于 v0.16.7 版本 · 2026.12.15</span>
-<span>本次 v0.16.7 的能力与边界以<a href="https://github.com/Clearlovesixteen/project-dev-agent/tree/v0.16.7" target="_blank" rel="noopener noreferrer">版本说明</a>为准，后续规划不代表已实现。</span>
+<span>团队介绍 · 基于 v0.17.0 版本 · 2026.12.29</span>
+<span>本次 v0.17.0 的能力与边界以<a href="https://github.com/Clearlovesixteen/project-dev-agent/tree/v0.17.0" target="_blank" rel="noopener noreferrer">版本说明</a>为准，后续规划不代表已实现。</span>
 </footer>
 </main>
 

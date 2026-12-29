@@ -163,3 +163,10 @@ changed 必须绑定本项目新版模型 ID 和当前有效业务草案 ID，�
 MCP 保存并核验结构化依据、实现决策和验收关联，不会独立发现所有业务关系或判断模式合理。新任务关闭保护是运行时校验；支持且已信任的原生 PreToolUse 检查补丁和终端修改前准备，其他专业 Skill 继续主导实施。特殊工具、任意脚本内部目标和宿主跳过钩子仍有覆盖缺口，不能称为全局写入沙箱。哈希不能证明业务语义有效，继续改代码后必须重新核对。
 
 保存任务时用 `response_view:"compact"` 返回修订号与诊断。同阶段已经具备的字段合并提交。工具拒绝时一次核对修正提示和相关字段；同一输入和状态重复失败，保留现场并说明阻塞。续做使用 `task_check(mode:"resume")`，实际验收使用默认 review 模式。正式 CLI tools call 沿用同一 MCP 注册与宿主权限。
+
+## 按需定位、修复与复核
+
+- 页面入口或测试位置不明确时，在当前上下文查询加 `feature_map:true`，使用 `data.feature_map_v1` 定位，仍须核对源码。未命中、来源待复核或有歧义时沿用普通检索，禁止为补图自动全仓扫描。
+- 只在项目明确配置 `assistance.strict_acceptance` 且需求要求时，为新任务在 `requirement_check.required_evidence` 中约定技术命令、绑定命名场景或人工视觉证据。更新时保留原声明。严格项依据 `quality.strict_acceptance` 逐项处理。缺少自动化证据时不可用文字替代。
+- 默认只给修复建议。项目启用 `guided_repair` 时，主会话需确认授权、同场景连续两次有效断言失败和唯一修改点。按需用 `task_check(mode:"resume",task_id,guided_repair:{action:"status"})` 查询额度。单独用 `task_update` 传当前 ID、修订和 `guided_repair:{action:"prepare",run_id,scenario_id,path,cause,expected_result,old_line,new_line}`。只在返回 `prepared` 后于本轮内立即调用原生 apply_patch，用一个 Update File、一个 @@ 和恰好一行删除与一行新增，使用原先申报的相对路径与整行文本。不要附加上下文行。未执行意图用 `cancel` 撤销。回执不明、原失败再次出现、额度耗尽、身份不可核或计划过期即停止自动修改，保留复现方法与风险。每任务合计两轮，先复测原失败项，成功后再检查全部必需项。
+- 项目启用 `independent_review` 且存在高风险写入时，按需在完整 `task_check` 带任务 ID 和 `counterexample_review:{risk:"critical_write"或"cross_module",acceptance_ids:[...]}`。仅复核所选的 1 到 5 项。隔离不足返回 `self_review`，不得当成独立审查。只有实际复现并得到确认后才能把线索转为回归用例，禁止将猜测写入模型。

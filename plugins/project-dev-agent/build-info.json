@@ -1,5 +1,5 @@
 {
-  "version": "0.16.7",
+  "version": "0.17.0",
   "node": ">=18.19.0",
   "business_model_mode": "writer",
   "dependencies": [
@@ -123,7 +123,7 @@
     {
       "path": ".codex-plugin/plugin.json",
       "bytes": 941,
-      "sha256": "cc5e56c8e8bf32a8a941cd2f61c4267116e908629b8526f243fc539946c221a0"
+      "sha256": "63a2988cfefcdb824ef48026b32a5d9402349b0cf795b9ba2c1a8f5484a60e75"
     },
     {
       "path": "fixtures/sample-project-template/.gitignore",
@@ -203,12 +203,12 @@
     {
       "path": "package.json",
       "bytes": 332,
-      "sha256": "4f59cbedb61c4c904bced9b09331f0482005ee0da94942903b704bd672b8626a"
+      "sha256": "a788d07d9b29d82e0062c511e9ded5d9026f13a6a71a4d31c1087ea972605d28"
     },
     {
       "path": "README.md",
       "bytes": 2394,
-      "sha256": "5293d1d73bbee96af9035dbd4ce9064cdee817118c621fbd046092ed6390471f"
+      "sha256": "1bfc783735ba909d9fc64c56291abcd615fd67978bb39a716c186b249055e86e"
     },
     {
       "path": "runtime/cli.mjs",
@@ -223,12 +223,12 @@
     {
       "path": "runtime/loader.mjs",
       "bytes": 7185,
-      "sha256": "ae08f571fc5c6b667afcd1a4f041e7cd7bf985e2dff7163056b6ab901a8519e8"
+      "sha256": "e46252a6eaaf720b1cc36c61d591e11b71f083ee71f7c265c69cba0ad6a59973"
     },
     {
       "path": "runtime/runtime-bundle.tgz",
-      "bytes": 961881,
-      "sha256": "a181a95380517da87bb5dfe5e0ba5a306b12bdd2eb20627735c9eafccbb04cdd"
+      "bytes": 990716,
+      "sha256": "56fc6c4d6c1dbbaeb311729d504be3f15c7719b19db63cdcdd03cc7c0f7bb060"
     },
     {
       "path": "skills/project-dev/agents/openai.yaml",
@@ -262,13 +262,13 @@
     },
     {
       "path": "skills/project-dev/references/workflow.md",
-      "bytes": 31544,
-      "sha256": "b79be003f5cd01cf2a68a7f2acc022c06bc118da21f3d5c1c9a679687197a712"
+      "bytes": 33441,
+      "sha256": "65c216ea116c93dceae03eb85e01d868a887eda9fd33063cf1302759d0f3bd7d"
     },
     {
       "path": "skills/project-dev/SKILL.md",
-      "bytes": 8845,
-      "sha256": "c20f8b7664af149e0aafb0e11706cfd8bec9a611f6688f9dc1857b83ab22eefd"
+      "bytes": 9053,
+      "sha256": "5abe1c0fc799587858213dcab7187c3adc0f98f25098c737fb259cb508817aef"
     },
     {
       "path": "skills/project-dev-setup/agents/openai.yaml",
