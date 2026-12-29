@@ -1,5 +1,5 @@
 import { TaskStore } from "../storage/task-store.js";
-import { assertBaseline, bindWorktree } from "../git/baseline.js";
+import { bindTaskBaseline } from "../git/baseline.js";
 import { assertTaskOwner, currentInteraction } from "../workflow/interaction.js";
 import { businessPlanIssues } from "../quality/business-plan-review.js";
 import { bindingKey } from "../quality/business-plan-targets.js";
@@ -15,8 +15,8 @@ export async function addTaskLocations(view: ImplementationView, root: string, t
   const task = await new TaskStore(root).load(taskId);
   if (!task.owner || task.phase !== "active") { view.gap("active_owned_task_required"); return; }
   assertTaskOwner(task);
-  const binding = await bindWorktree(root);
-  await assertBaseline(binding, task);
+  // 在读取任务并确认归属之后现场核验一次，计划检查使用同一份核验结果。
+  const binding = await bindTaskBaseline(root, task);
   view.setInputKind(task.spec_input?.kind);
   const plan = task.business_plans?.at(-1);
   if (!plan) { view.gap("business_plan_missing"); return; }

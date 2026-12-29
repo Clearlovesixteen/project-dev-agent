@@ -1,7 +1,7 @@
 import { resolve, win32 } from "node:path";
 import type { NativeHookInput } from "./contracts.js";
-import { classifyCommand, shellDialect, singleCommand, type CommandDecision } from "./shell-policy.js";
-import { shellSyntax } from "./shell-syntax.js";
+import { classifySyntax, shellDialect, singleWords, type CommandDecision } from "./shell-policy.js";
+import { shellSyntax, type ShellSyntax } from "./shell-syntax.js";
 import { programName } from "./shell-commands.js";
 
 const PROJECT_TOOLS = new Set(["project_prepare", "project_scan", "project_context", "knowledge_search", "task_open", "task_update", "task_check",
@@ -30,14 +30,35 @@ function pluginCommand(args: string[] | undefined, cwd: string, root: string): b
     "insights issues", "insights trace", "insights report", "baseline read"].includes(action) || args[2] === "doctor";
 }
 
-/** 按宿主实际 shell 与参数语法判定；未知不等于已确认写入，也不直接得到读取豁免。 */
-export function toolCommandDecision(input: NativeHookInput, pluginRoot?: string): CommandDecision | undefined {
-  if (!["Bash", "exec_command", "shell_command", "shell"].includes(input.tool_name ?? "")) return undefined;
+/** 一个原生事件的解析结果。只在本次调用的局部变量传递，不跨事件缓存授权或命令文本。 */
+export type ToolAnalysis = {
+  kind: "shell" | "patch" | undefined;
+  decision?: CommandDecision;
+  syntax?: ShellSyntax;
+  words?: string[];
+};
+
+export function inspectTool(input: NativeHookInput, pluginRoot?: string): ToolAnalysis {
+  if (["apply_patch", "Edit", "Write"].includes(input.tool_name ?? "")) return { kind: "patch" };
+  if (!["Bash", "exec_command", "shell_command", "shell"].includes(input.tool_name ?? "")) return { kind: undefined };
   const args = toolArguments(input), command = args?.command ?? args?.cmd;
-  const dialect = shellDialect(input.cwd, args?.shell), classified = classifyCommand(command, dialect);
-  if (pluginRoot && pluginCommand(singleCommand(command, dialect), input.cwd, pluginRoot))
-    return { classification: "management", reason: "COMMAND_MANAGEMENT_PLUGIN_CLI", dialect };
-  return classified;
+  const dialect = shellDialect(input.cwd, args?.shell);
+  // 宿主只能提供一个确定的命令。字段冲突时不能用一个字段申请只读、另一个字段实际写入。
+  if (typeof command !== "string" || args?.command != null && args?.cmd != null && args.command !== args.cmd)
+    return { kind: "shell", decision: { classification: "unknown", reason: "COMMAND_UNKNOWN_SYNTAX", dialect } };
+  const syntax = shellSyntax(command, dialect), words = singleWords(syntax);
+  const knownShell = args?.shell == null || typeof args.shell === "string" &&
+    ["sh", "bash", "zsh", "powershell", "pwsh", "cmd"].includes(programName(args.shell));
+  const decision: CommandDecision = pluginRoot && pluginCommand(words, input.cwd, pluginRoot)
+    ? { classification: "management", reason: "COMMAND_MANAGEMENT_PLUGIN_CLI", dialect }
+    : classifySyntax(syntax, dialect, 0, knownShell);
+  const kind = ["read_only", "management"].includes(decision.classification) ? undefined : "shell";
+  return { kind, decision, syntax, ...(words ? { words } : {}) };
+}
+
+/** 供单独使用分类器的调用方保留原返回结构。 */
+export function toolCommandDecision(input: NativeHookInput, pluginRoot?: string) {
+  return inspectTool(input, pluginRoot).decision;
 }
 
 /** 工具可以在另一个目录执行。相对路径按工具目录解释，缺省才用聊天目录。 */
@@ -47,11 +68,9 @@ export function toolWorkingDirectory(input: NativeHookInput): string {
   return typeof directory === "string" ? resolve(input.cwd, directory) : input.cwd;
 }
 
-export function writeKind(input: NativeHookInput, pluginRoot?: string): "patch" | "shell" | undefined {
-  if (["apply_patch", "Edit", "Write"].includes(input.tool_name ?? "")) return "patch";
-  const decision = toolCommandDecision(input, pluginRoot);
-  if (decision) return ["read_only", "management"].includes(decision.classification) ? undefined : "shell";
-  return undefined;
+/** 独立调用时按最新宿主输入重新判断，超时兜底不能引用其他事件的结果。 */
+export function writeKind(input: NativeHookInput, pluginRoot?: string) {
+  return inspectTool(input, pluginRoot).kind;
 }
 
 export function patchPaths(input: NativeHookInput): string[] {
@@ -67,12 +86,11 @@ export function patchPaths(input: NativeHookInput): string[] {
  * 提取少量可以静态确认的 shell 写入目标。
  * 返回 null 表示命令本身是 Git 状态操作，不直接写业务文件，返回 undefined 表示不能安全确定目标。
  */
-export function shellWritePaths(input: NativeHookInput): string[] | null | undefined {
-  const args = toolArguments(input), command = args?.command ?? args?.cmd;
-  const decision = toolCommandDecision(input);
-  if (decision?.classification !== "write" || typeof command !== "string") return undefined;
-  const syntax = shellSyntax(command, decision.dialect);
-  if (syntax.state === "unknown") return undefined;
+export function shellWritePaths(input: NativeHookInput, analysis = inspectTool(input)): string[] | null | undefined {
+  const { decision, syntax } = analysis;
+  if (decision?.classification !== "write" || syntax?.state !== "parsed") return undefined;
+  // 重定向会引入段外目标，不能因文件名恰好和程序同名而放行。
+  if (syntax.tokens.some(token => token.kind === "operator" && token.value.includes(">"))) return undefined;
   const segments: string[][] = [];
   let words: string[] = [];
   for (const token of syntax.tokens) {

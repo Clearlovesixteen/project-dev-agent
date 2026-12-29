@@ -306,7 +306,10 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
   if (mode === "sdd") assert.equal((compactTaskReceipt(savedChecks).data as { business_plan_status: string }).business_plan_status, "retained");
   const skipped = await runValidation(binding, task.id, check.id);
   assert.equal(skipped.outcome, "ok", JSON.stringify(skipped));
-  const pending = (await quality()).business_plan;
+  const reviewWithSkipped = (await service.check({task_id: task.id})).data as any;
+  const pending = reviewWithSkipped.quality.business_plan;
+  assert.ok(reviewWithSkipped.recovery_actions.some((item:any) => item.action === "review_business_scenarios"));
+  assert.ok(!reviewWithSkipped.recovery_actions.some((item:any) => item.action === "record_business_plan"));
   assert.equal(pending.scenarios[0].state, "skipped", JSON.stringify(pending));
   assert.equal((await service.applyBusiness({ task_id: task.id, expected_revision: task.revision, delta_id: deltaId, sources: [code("fresh", newPolicy)] })).code,
     "BUSINESS_PLAN_INCOMPLETE");
@@ -315,7 +318,25 @@ for (const mode of ["sdd", "prd", "retry", "deleted", "lost-ack", "partial", "ch
   await update({ validation_plan: { checks: [check] } });
   const run = await runValidation(binding, task.id, check.id);
   assert.equal(run.outcome, "ok", JSON.stringify(run));
-  assert.deepEqual((await quality()).business_plan.scenarios.map((item: any) => item.state), acceptance.map(() => "passed"));
+  // PRD 和 SDD 都走真实审查。命名运行在每轮只读一次，下一轮必须重新读，不能跨快照缓存。
+  const originalRead = ProjectFiles.prototype.read;
+  let reads = 0;
+  try {
+    ProjectFiles.prototype.read = function(path, maximum) {
+      if (path.endsWith("/" + run.data.id + ".json")) reads++;
+      return originalRead.call(this, path, maximum);
+    };
+    for (let round = 1; round <= 2; round++) {
+      const current = await quality();
+      assert.equal(reads, round);
+      assert.deepEqual(current.business_plan.scenarios.map((item: any) => item.state), acceptance.map(() => "passed"));
+      const summary = current.acceptance_coverage;
+      assert.equal(summary.total, task.acceptance_criteria.length);
+      assert.equal(summary.supported, 0, "不能把普通命名用例通过当成逐条断言已经覆盖");
+      assert.ok(summary.items.some((item: any) => item.observed.includes("named_test")));
+      assert.ok(!JSON.stringify(summary).includes(run.data.output_sha256));
+    }
+  } finally { ProjectFiles.prototype.read = originalRead; }
   if (existing) {
     // 完整验收可复用同一源码的解析；再次检查前修改受保护代码必须立即失效。
     assert.equal((await quality()).business_plan.boundary.state, "checked");

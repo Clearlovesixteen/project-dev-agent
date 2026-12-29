@@ -13,7 +13,8 @@ import {
 import { reviewSnapshot } from "../git/review-snapshot.js";
 import { ValidationRunSchema } from "./validation-contracts.js";
 import { currentValidationChecks } from "./validation-plan.js";
-import { saveValidationRun, validationRuns } from "./validation-store.js";
+import { inspectValidationFinish, validationNextStep } from "./validation-freshness.js";
+import { MAX_VALIDATION_RUNS, saveValidationRun, validationRuns } from "./validation-store.js";
 import { behaviorArguments, BehaviorCapture } from "./behavior-execution.js";
 import { assertEnhancedModelWrites } from "../runtime/business-model-release.js";
 
@@ -40,14 +41,17 @@ export async function runValidation(
   if (!(await currentValidationChecks(binding, plan, task.acceptance_criteria)).has(checkId))
     throw new AppError(
       "VALIDATION_PLAN_STALE",
-      "检查脚本或配置已变化，请刷新计划后执行",
+      validationNextStep("check_invalid"),
     );
   const files = new ProjectFiles(binding.root),
     previous = await validationRuns(files, taskId);
-  if (previous.truncated || previous.runs.length >= 100)
+  // 读取条目到达上限时无法推断运行次数，避免误导用户清理历史或反复重跑。
+  if (previous.truncated || previous.runs.length >= MAX_VALIDATION_RUNS)
     throw new AppError(
       "VALIDATION_RUN_LIMIT",
-      "本任务已达100次检查运行，请缩小任务范围后继续",
+      previous.truncated
+        ? "验证目录超出读取上限，运行记录读取不完整。停止重跑，保留原记录并核对中断与异常条目。"
+        : `本任务已达 ${MAX_VALIDATION_RUNS} 次检查运行。停止重跑，保留原记录，先核对已有效的检查和仍缺的证据。`,
     );
   const cwd = check.cwd === "." ? binding.root : await files.path(check.cwd);
   const args = behaviorArguments(check), behavior = check.behavior_report ? new BehaviorCapture(binding.root, check.behavior_report) : undefined;
@@ -181,24 +185,12 @@ export async function runValidation(
     };
     child.once("close", finish);
   });
-  let end_snapshot: string | null = null,
-    current = false;
-  try {
-    await assertBaseline(binding, task);
-    end_snapshot = (
-      await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline)
-    ).hash;
-    const latest = await store.load(taskId);
-    current =
-      latest.phase === "active" &&
-      latest.validation_plans?.at(-1)?.version === plan.version &&
-      (!behavior || latest.business_plans?.at(-1)?.fingerprint === businessPlanFingerprint) &&
-      (await currentValidationChecks(binding, plan, latest.acceptance_criteria)).has(checkId);
-  } catch {
-    /* 快照不可读取或任务被中止时，不能认定运行结果可用于当前验收。 */
-  }
+  // 结束时沿用原有效性判断。即使命令失败，也要分别告知它是否仍代表当前快照。
+  const { end_snapshot, stale } = await inspectValidationFinish(binding, task, store, {
+    snapshot: snapshot.hash, plan, checkId, behavior: !!behavior, businessPlanFingerprint,
+  });
   const state =
-    result.state === "passed" && (!current || end_snapshot !== snapshot.hash)
+    result.state === "passed" && stale
       ? "stale"
       : result.state;
   const run = ValidationRunSchema.parse({
@@ -235,6 +227,11 @@ export async function runValidation(
     code: state === "passed" ? "VALIDATION_PASSED" : "VALIDATION_NOT_PASSED",
     data: {
       ...run,
+      ...stale,
+      // 仅复用启动前已读取的记录。未完成标记可能来自中断进程，不能据此认定重复或阻止执行。
+      ...(previous.unfinished.some(item => item.check_id === checkId && item.plan_version === plan.version)
+        ? { unfinished_at_start: true, overlap_hint: "启动前存在同一检查和计划的未结记录。核对原进程或中断情况，以当前审查为准。" }
+        : {}),
       log_reference: join(
         binding.root,
         `.project-dev/local/validation/${taskId}/${id}.json`,

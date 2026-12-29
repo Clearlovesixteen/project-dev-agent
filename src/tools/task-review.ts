@@ -1,3 +1,4 @@
+import { compactAcceptanceCoverage } from "../quality/acceptance-coverage.js";
 import type { ToolResult } from "../domain/result.js";
 
 type Fields = Record<string, unknown>;
@@ -13,6 +14,7 @@ export function compactReview(result: ToolResult): ToolResult {
   const data = object(result.data);
   if (result.outcome === "error" || !data.task_id || data.mode === "resume") return result;
   const quality = object(data.quality), execution = object(quality.execution), checks = object(quality.business_checks);
+  const coverage = compactAcceptanceCoverage(quality.acceptance_coverage);
   const scenarios = rows(checks.scenarios), delta = object(quality.business_delta);
   const focus = scenarios.filter(item => item.adopted_rule && item.coverage !== "checked");
   return { ...result, data: {
@@ -21,12 +23,13 @@ export function compactReview(result: ToolResult): ToolResult {
       "next_actions", "recovery_actions", "retry_same_input", "retry_state", "structurally_reviewed", "evaluation"]),
     blockers: rows(data.blockers).map(item => pick(item, ["code", "stage", "action", "tool", "details"])),
     ...(data.quality ? { quality: {
+      ...(coverage ? { acceptance_coverage: coverage } : {}),
       ...pick(quality, ["state", "index_state", "model_review_pending", "business_plan", "next_step", "message"]),
       ...Object.fromEntries(["implementation", "feedback", "business_assessment", "requirements", "reuse"].map(key =>
         [key, pick(quality[key], ["state", "required", "issues", "violations"])])),
-      execution: { ...pick(execution, ["state", "required", "plan_version", "truncated", "reason"]),
+      execution: { ...pick(execution, ["state", "required", "plan_version", "truncated", "active_check_id", "run_limit_reached", "reason"]),
         checks: rows(execution.checks).map(check => pick(check, ["id", "state", "run_id", "exit_code", "acceptance_ids",
-          "source_plan_version", "execution_reused", "business_binding_changed"])) },
+          "stale_reason", "source_plan_version", "execution_reused", "business_binding_changed"])) },
       business_delta: { state: delta.state, items: rows(delta.items).map(item =>
         pick(item, ["id", "model_id", "rule_id", "state", "acceptance_ids", "recovery_pending"])) },
       ...(quality.business_checks ? { business_checks: {

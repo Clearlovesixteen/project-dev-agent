@@ -2,7 +2,9 @@ import type { WorktreeBinding } from "../git/index.js";
 import type { Task } from "../domain/task.js";
 import { AppError } from "../domain/error.js";
 import { ProjectFiles } from "../storage/project-files.js";
-import { validationRuns } from "./validation-store.js";
+import type { ValidationRun } from "./validation-contracts.js";
+import { reviewStaleReason } from "./validation-guidance.js";
+import { MAX_VALIDATION_RUNS, validationRuns } from "./validation-store.js";
 import { storedProofs } from "./validation-target.js";
 import { validationCheckState } from "./validation-plan.js";
 
@@ -14,7 +16,7 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
-export async function validationReview(binding: WorktreeBinding, task: Task, snapshot: string, changed: string[]) {
+export async function validationReview(binding: WorktreeBinding, task: Task, snapshot: string, changed: string[], selected?: Map<string, ValidationRun>) {
   const plan = task.validation_plans?.at(-1), required = task.validation_policy === 1 || !!plan;
   const limitation = "运行记录由本地执行器生成，不能由 task_update 声明通过；同一电脑的文件所有者仍可改写本地资料。代码快照不覆盖忽略依赖、外部服务或运行中改后恢复的瞬时状态。检查成功不等于业务正确。";
   if (!plan) return { state: required && changed.some(productionPath) ? "missing" as const : required ? "not_applicable" as const : "legacy" as const,
@@ -24,7 +26,8 @@ export async function validationReview(binding: WorktreeBinding, task: Task, sna
     required, checks: [], plan_version: plan.version, reason: plan.plan.not_applicable_reason, limitation };
   const { runs, unfinished, truncated } = await validationRuns(new ProjectFiles(binding.root), task.id);
   // 旧计划中的进程也可能继续修改源码，不能被新计划的成功结果掩盖。
-  const active = unfinished.some(item => alive(item.pid));
+  // 只探测一次。保留启动记录中的真实检查 ID，不能把受牵连的第一项当成正在运行的检查。
+  const active = unfinished.find(item => alive(item.pid));
   const files = new ProjectFiles(binding.root);
   const byVersion = new Map(await Promise.all((task.validation_plans ?? []).map(async previous =>
     [previous.version, previous.version === plan.version ? saved : await storedProofs(files, previous)] as const)));
@@ -44,13 +47,18 @@ export async function validationReview(binding: WorktreeBinding, task: Task, sna
       .sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
     const exact = run && run.command === check.command && JSON.stringify(run.args) === JSON.stringify(check.args) && run.cwd === check.cwd;
     const state = !currentChecks.has(check.id) ? "plan_stale" : active || started && (!run || started.started_at >= run.started_at) ? "unfinished" : !run ? "not_run" : !exact || run.start_snapshot !== snapshot || run.end_snapshot !== snapshot ? "stale" : run.state;
-    return { id: check.id, description: check.description, acceptance_ids: check.acceptance_ids, state, ...(run ? { run_id: run.id, exit_code: run.exit_code,
+    // 只把同次完整审查已经核实的命名运行交给后续业务审查。绝不将日志附加到对外结果。
+    if (run?.behavior && state === "passed" && !truncated) selected?.set(run.id, run);
+    const reason = state === "stale" && run ? reviewStaleReason(run, snapshot, !!exact) : undefined;
+    return { ...(reason ? { stale_reason: reason } : {}), id: check.id, description: check.description, acceptance_ids: check.acceptance_ids, state, ...(run ? { run_id: run.id, exit_code: run.exit_code,
       ...(run.plan_version !== plan.version && state === "passed" ? { execution_reused: true, source_plan_version: run.plan_version,
         business_binding_changed: byVersion.get(run.plan_version)?.[check.id] !== proof } : {}),
       log_reference: `.project-dev/local/validation/${task.id}/${run.id}.json`, output_truncated: run.output_truncated } : {}) };
   });
   return { state: !truncated && checks.every(check => check.state === "passed") ? "checked" as const : "pending" as const,
-    required, plan_version: plan.version, checks, truncated, limitation };
+    required, plan_version: plan.version, checks, truncated,
+    ...(active ? { active_check_id: active.check_id } : {}),
+    ...(runs.length >= MAX_VALIDATION_RUNS ? { run_limit_reached: true } : {}), limitation };
 }
 export function assertValidationReview(review: Awaited<ReturnType<typeof validationReview>>) {
   if (!review.required || ["checked", "not_applicable"].includes(review.state)) return;

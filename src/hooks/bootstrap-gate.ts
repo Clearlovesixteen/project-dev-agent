@@ -1,17 +1,15 @@
 import type { NativeHookInput } from "./contracts.js";
-import { singleCommand, shellDialect } from "./shell-policy.js";
 import { programName } from "./shell-commands.js";
-import { toolArguments } from "./tool-policy.js";
+import { inspectTool } from "./tool-policy.js";
 import type { WorktreeBinding } from "../git/baseline.js";
 import { TaskStore } from "../storage/task-store.js";
 import { readGit } from "../git/command.js";
 import { RelativePathSchema } from "../domain/common.js";
 
 /** 仅识别单条普通初始暂存/提交命令，拒绝改仓库参数、脚本串联和修改既有历史的选项。 */
-export function isBootstrapCommand(input: NativeHookInput): boolean {
+export function isBootstrapCommand(input: NativeHookInput, analysis = inspectTool(input)): boolean {
   if (!["Bash", "exec_command", "shell_command", "shell"].includes(input.tool_name ?? "")) return false;
-  const inputArgs = toolArguments(input);
-  const args = singleCommand(inputArgs?.cmd ?? inputArgs?.command, shellDialect(input.cwd, inputArgs?.shell));
+  const args = analysis.words;
   if (!args || programName(args[0] ?? "") !== "git") return false;
   const options = args.slice(2);
   if (args[1] === "add") {

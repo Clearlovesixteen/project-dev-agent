@@ -2,16 +2,17 @@ import type { DiagnosticContext } from "../observability/diagnostic-context.js";
 import type { NativeHookInput } from "./contracts.js";
 import { projectTool, toolArguments } from "./tool-policy.js";
 import type { CommandDecision } from "./shell-policy.js";
-import { shellSyntax } from "./shell-syntax.js";
+import { shellSyntax, type ShellSyntax } from "./shell-syntax.js";
 import { programName } from "./shell-commands.js";
 
 /** 只返回有限能力族；未知程序、参数、分支和文件名绝不进入诊断对象。 */
-function family(words: string[]): NonNullable<DiagnosticContext["command_family"]> {
+function family(words: string[], readOnly: boolean): NonNullable<DiagnosticContext["command_family"]> {
   const program = programName(words[0] ?? "");
   if (program === "git") {
     let index = 1;
     while (["--no-pager", "--no-optional-locks", "--literal-pathspecs"].includes(words[index] ?? "")) index++;
     const action = words[index];
+    if (readOnly && (action === "tag" || action === "ls-tree")) return "git_read";
     if (action === "restore") return "git_restore";
     if (action === "add") return "git_add";
     if (["status", "diff", "show", "log", "ls-files", "rev-parse", "check-ignore"].includes(action ?? "")) return "git_read";
@@ -26,7 +27,7 @@ function family(words: string[]): NonNullable<DiagnosticContext["command_family"
 }
 
 /** 补充一次纯词法快照；不执行命令、不查Git、不解析或持久化任意原始参数。 */
-export function hookDiagnosticContext(input: NativeHookInput, decision?: CommandDecision): DiagnosticContext {
+export function hookDiagnosticContext(input: NativeHookInput, decision?: CommandDecision, parsed?: ShellSyntax): DiagnosticContext {
   const context: DiagnosticContext = { version: 1, native_tool: projectTool(input.tool_name) ? "project_mcp"
     : input.tool_name === "apply_patch" ? "patch" : input.tool_name === "Edit" ? "edit" : input.tool_name === "Write" ? "write"
     : decision ? "shell" : "other" };
@@ -34,7 +35,7 @@ export function hookDiagnosticContext(input: NativeHookInput, decision?: Command
   context.command_class = decision.classification; context.shell_dialect = decision.dialect;
   const args = toolArguments(input), command = args?.command ?? args?.cmd;
   if (typeof command !== "string") return { ...context, command_shape: "unknown", command_family: "unknown" };
-  const syntax = shellSyntax(command, decision.dialect);
+  const syntax = parsed ?? shellSyntax(command, decision.dialect);
   if (syntax.state === "unknown") return { ...context, command_shape: syntax.reason === "DYNAMIC" ? "dynamic" : "unknown", command_family: "unknown" };
   const operators = syntax.tokens.filter(token => token.kind === "operator").map(token => token.value);
   context.command_shape = operators.some(value => value.includes(">")) ? "redirection" : operators.some(value => [";", "&&", "||", "&"].includes(value)) ? "chain" : operators.includes("|") ? "pipeline" : "single";
@@ -44,7 +45,7 @@ export function hookDiagnosticContext(input: NativeHookInput, decision?: Command
     else { if (words.length) segments.push(words); words = []; }
   }
   if (words.length) segments.push(words);
-  const families = [...new Set(segments.map(family))];
+  const families = [...new Set(segments.map(segment => family(segment, decision.classification === "read_only")))];
   context.command_family = families.length === 1 ? families[0]! : families.every(value => ["number_lines", "text_read"].includes(value)) && families.includes("number_lines") ? "number_lines" : "unknown";
   return context;
 }

@@ -134,3 +134,29 @@ test("本机监听探测和明确禁用外部配置的健康查询只读，写�
     "curl -q http://localhost:5177/reset", "curl -q http://example.com:5177/health"])
     assert.equal(kind(command), "shell", command);
 });
+
+test("Git 文件树与标签只对白名单中的本地静态展示语法豁免", () => {
+  for (const command of ["git ls-tree -r --name-only HEAD -- tests/", "git ls-tree -r --name-only v0.16.7 tests", "git ls-tree -r --name-only HEAD -- 'src/药品 列表.ts'",
+    "git ls-tree -r --name-only refs/heads/main -- src/app.ts | head -20", "git tag --list", "git tag --list v0.16.7"])
+    assert.equal(kind(command), undefined, command);
+  assert.equal(kind('git.exe ls-tree -r --name-only HEAD -- "src\\药品 列表.ts"', true), undefined);
+  for (const command of ["git tag --list | ./tools/head -n 5", "git tag --list | git -C ../other status",
+    "git tag --list | bash -c 'cat src/main'", "git ls-tree -r --name-only HEAD -- tests//",
+    "git ls-tree -r --name-only HEAD -- /", "git tag --list v0.16.7 --delete", "git tag --list -f", "git tag --list '*'", "git tag --list --format=x",
+    "git tag --list v0.16.7 --contains HEAD", "git --git-dir=other tag --list", "git --work-tree ../other ls-tree -r --name-only HEAD src",
+    "git ls-tree -r --name-only HEAD -- --output", "git ls-tree -r --name-only --help src", "git ls-tree -r --name-only HEAD src/../out",
+    "git ls-tree -r --name-only HEAD src/*", "git ls-tree -r --name-only HEAD -- 'src/*'", "git ls-tree -r --name-only HEAD 'src/$file'",
+    "git ls-tree -r --name-only HEAD -- src other", "git ls-tree -r --name-only HEAD -- src | cat > out", "git tag --list | tee other",
+    "git tag --list | xargs touch", "git tag --list | git checkout -- src", "git tag --list || rm other", "git tag --list; touch other",
+    "git tag --list && git switch other", "git tag --list $(touch other)", "git tag --list `touch other`", "cd ../other && git tag --list",
+    "git -C ../other ls-tree -r --name-only HEAD src", "./git tag --list", "/other/git tag --list", "git ls-tree -r --name-only HEAD '--' '../other'"])
+    assert.equal(kind(command), "shell", command);
+  for (const command of ["git tag --list | Set-Content other", "git ls-tree -r --name-only HEAD ..\\other",
+    "git.exe ls-tree -r --name-only HEAD $path", "git ls-tree -r --name-only HEAD C:\\other"])
+    assert.equal(kind(command, true), "shell", command);
+  const input = { hook_event_name: "PreToolUse" as const, cwd: "/work", session_id: "git-test", tool_name: "exec_command" };
+  assert.equal(writeKind({ ...input, tool_input: { cmd: "git tag --list", shell: "custom-shell" } }), "shell");
+  assert.equal(writeKind({ ...input, tool_input: { cmd: "git tag bad", command: "git tag --list" } }), "shell");
+  assert.equal(shellWritePaths({ ...input, tool_input: { cmd: "git tag --list > git" } }), undefined);
+  assert.equal(shellWritePaths({ ...input, tool_input: { cmd: "git tag --list --delete other && touch src/auth.js" } }), undefined);
+});

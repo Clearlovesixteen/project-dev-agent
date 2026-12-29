@@ -22,6 +22,16 @@ const State = z.object({
 }).strict();
 type ParticipationState = z.infer<typeof State>;
 
+/** 只查看由插件产生的结果类型。纯详情和历史回看不会写参与记录，无须为归档再绑定一次。
+ * 开发查询即使资料过期也要保留归档，用来撤下旧依据。未携带查询类型的旧版结果同样需要处理。
+ */
+export function needsParticipation(tool: string, data?: Record<string, unknown>): data is Record<string, unknown> {
+  if (!data) return false;
+  if (tool === "project_context") return isImplementationQuery(data);
+  if (tool === "task_check" || tool === "task_open") return data.phase === "active";
+  return tool === "task_update";
+}
+
 /**
  * 本地运行状态与诊断开关分开：关闭上报仍保留修改前检查。
  * 路径使用项目/会话/执行者的 HMAC；不保存需求、源码、命令或真实路径。
@@ -87,12 +97,8 @@ export class ParticipationStore {
   /** 只接受成功/部分成功的本插件真实返回，不接受调用方自报“已经使用插件”。 */
   async observedTool(project: string, interaction: InteractionContext, branch: string | null, tool: string,
     value: { outcome?: string; data?: Record<string, unknown> }) {
-    if (!value.data || value.outcome === "error" || !["project_context", "task_open", "task_update", "task_check"].includes(tool)) return;
     const data = value.data;
-    // 模型详情和符号定位是只读补充。即使结果需要复核，也不能覆盖已经查实的开发依据或本轮确认。
-    if (tool === "project_context" && !isImplementationQuery(data)) return;
-    // 历史查询与跨会话只读查看不属于当前任务接续，不能覆盖当前任务或清零待检查记录。
-    if ((tool === "task_check" || tool === "task_open") && data.phase !== "active") return;
+    if (value.outcome === "error" || !needsParticipation(tool, data)) return;
     const savedTask = (tool === "task_check" ? data.recorded_task : data) as { owner?: { session_id: string; actor_id: string } } | undefined;
     const owner = interactionOwner(interaction);
     // 协作确认只计入子执行者自己的回执；显式查看其他会话的历史仍不建立绑定。

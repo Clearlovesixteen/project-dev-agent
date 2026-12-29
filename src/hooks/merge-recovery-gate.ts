@@ -5,8 +5,7 @@ import { assertMergeRecovery, assertMergeResolved, resolveRecoverySource } from 
 import { reviewSnapshot } from "../git/review-snapshot.js";
 import { ProjectFiles } from "../storage/project-files.js";
 import type { NativeHookInput } from "./contracts.js";
-import { toolArguments, toolWorkingDirectory, writeKind } from "./tool-policy.js";
-import { singleCommand, shellDialect } from "./shell-policy.js";
+import { toolWorkingDirectory, type ToolAnalysis } from "./tool-policy.js";
 import type { DiagnosticContext } from "../observability/diagnostic-context.js";
 import { diagnosticAction } from "./diagnostic-context.js";
 
@@ -26,7 +25,7 @@ export function savedValidation(words: string[] | undefined, input: NativeHookIn
 
 /** 恢复任务不获得普通终端写权限，只识别精确文件补丁及不含组合语法的restore/add。 */
 export async function mergeRecoveryWrite(input: NativeHookInput, binding: WorktreeBinding, task: Task, pluginRoot: string,
-  diagnostic: DiagnosticContext, patchTargets: readonly string[]): Promise<{ reason: string; instruction: string } | undefined> {
+  diagnostic: DiagnosticContext, patchTargets: readonly string[], analysis: ToolAnalysis): Promise<{ reason: string; instruction: string } | undefined> {
   const recovery = task.workspace_baseline?.merge_recovery;
   if (!recovery) return;
   diagnostic.stage = "merge"; diagnostic.initial_conflict_count = Math.min(recovery.conflicts.length, 500); diagnostic.recovery_source = recovery.source ? "selected" : "not_selected";
@@ -43,11 +42,10 @@ export async function mergeRecoveryWrite(input: NativeHookInput, binding: Worktr
   const allowed = new Set(recovery.conflicts.map(item => item.path));
   if (snapshot.paths.some(path => !allowed.has(path))) { diagnostic.target_scope = "outside"; return stop("MERGE_RECOVERY_SCOPE", "检测到恢复范围外的新改动；先核对来源，不将其归入当前冲突任务。"); }
   let targets: readonly string[];
-  const args = toolArguments(input);
-  const isPatch = writeKind(input) === "patch";
+  const isPatch = analysis.kind === "patch";
   if (isPatch) targets = patchTargets;
   else {
-    const words = singleCommand(args?.command ?? args?.cmd, shellDialect(input.cwd, args?.shell));
+    const words = analysis.words;
     if (savedValidation(words, input, binding, task, pluginRoot)) {
       diagnostic.stage = "validation"; diagnostic.command_family = "validation";
       await assertMergeResolved(binding, recovery);

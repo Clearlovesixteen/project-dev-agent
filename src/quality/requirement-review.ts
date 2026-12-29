@@ -221,20 +221,23 @@ export async function stampRequirementSources(
 export async function requirementReview(binding: WorktreeBinding, task: Task) {
   if (!task.development_policy)
     return { state: "legacy", required: false, items: [] };
-  const sources = latestSources(task.requirement_sources ?? []),
-    items = [];
+  // 同一份 SDD 常被多条验收引用。每次调用重新选最新版本，按来源记录复用核验，
+  // 不按路径合并不同引文，不能把上一轮或其他工作树的结果带进关闭与发布检查。
+  const sources = new Map((task.requirement_sources ?? []).map(source => [source.input.id, source]));
+  const status = new Map<Record, Promise<boolean>>();
+  const currentSource = (source: Record) => {
+    let check = status.get(source);
+    if (!check) {
+      check = available(binding, task, source);
+      status.set(source, check);
+    }
+    return check;
+  };
+  const items = [];
   for (const item of task.acceptance_criteria) {
-    const check = sourceCheck(item),
-      selected = check.source_ids.map((id) =>
-        sources.find((source) => source.input.id === id),
-      );
-    const current =
-      selected.every(Boolean) &&
-      (
-        await Promise.all(
-          selected.map((source) => available(binding, task, source!)),
-        )
-      ).every(Boolean);
+    const check = sourceCheck(item);
+    const selected = check.source_ids.map(id => sources.get(id));
+    const current = selected.every(Boolean) && (await Promise.all(selected.map(source => currentSource(source!)))).every(Boolean);
     const bound =
       item.requirement_versions?.length === selected.length &&
       selected.every((source) =>

@@ -9,7 +9,8 @@ import { businessBoundary } from "./business-boundary.js";
 import { businessInputsCurrent, modificationScope, planFingerprint } from "./business-plan.js";
 import type { BusinessPlanRecord } from "./business-plan-contracts.js";
 import { activeBusinessDeltas, planRule, relatedPaths, ruleKey } from "./business-plan-targets.js";
-import { readValidationRun } from "./validation-store.js";
+import type { ValidationRun } from "./validation-contracts.js";
+import { reviewRunReader } from "./validation-store.js";
 import type { validationReview } from "./validation-review.js";
 import { businessPlanRequired } from "./business-plan-policy.js";
 import { additionalReviewPaths, verifyBusinessRecovery } from "./business-plan-recovery.js";
@@ -19,9 +20,9 @@ import { reviewRecoveryBoundary } from "./business-recovery-boundary.js";
 type Execution = Awaited<ReturnType<typeof validationReview>>;
 
 /** 只接受当前计划和代码快照上，插件报告器记录的唯一命名测试通过。 */
-async function behaviorReview(files: ProjectFiles, task: Task, record: BusinessPlanRecord, execution: Execution, snapshot: string) {
+async function behaviorReview(files: ProjectFiles, task: Task, record: BusinessPlanRecord, execution: Execution, snapshot: string, selected?: ReadonlyMap<string, ValidationRun>) {
   const plan = task.validation_plans?.at(-1);
-  const cache = new Map<string, ReturnType<typeof readValidationRun>>();
+  const loadRun = reviewRunReader(files, task.id, selected);
   const cases = [];
   for (const scenario of record.input.scenarios) {
     const check = plan?.plan.checks.find(item => item.id === scenario.check_id);
@@ -30,9 +31,7 @@ async function behaviorReview(files: ProjectFiles, task: Task, record: BusinessP
     if (check?.behavior_report && check.acceptance_ids.includes(scenario.acceptance_id) && behaviorFiles(check).includes(scenario.test_file)) {
       state = summary?.state ?? "not_run";
       if (summary?.state === "passed" && summary.run_id) {
-        let loaded = cache.get(summary.run_id);
-        if (!loaded) { loaded = readValidationRun(files, task.id, summary.run_id); cache.set(summary.run_id, loaded); }
-        const run = await loaded;
+        const run = await loadRun(summary.run_id);
         const matches = run.behavior?.cases.filter(item => item.file === scenario.test_file && item.name === scenario.test_name) ?? [];
         // 运行结果即便可复用，也必须命中当前业务计划指纹和唯一命名测试。
         const current = run.plan_version === (summary.source_plan_version ?? plan?.version)
@@ -91,7 +90,7 @@ export async function businessPlanIssues(binding: WorktreeBinding, task: Task, r
 }
 
 /** 已验证的模型可以回写草案。范围、来源或真实行为不通过时，关闭和模型发布共用同一门槛。 */
-export async function businessPlanReview(binding: WorktreeBinding, task: Task, snapshot: string, changed: string[], execution: Execution) {
+export async function businessPlanReview(binding: WorktreeBinding, task: Task, snapshot: string, changed: string[], execution: Execution, selected?: ReadonlyMap<string, ValidationRun>) {
   const record = task.business_plans?.at(-1);
   if (!record) {
     if (!await businessPlanRequired(binding, task)) return { state: "not_applicable" as const, required: false };
@@ -106,7 +105,7 @@ export async function businessPlanReview(binding: WorktreeBinding, task: Task, s
       if (recovered.review_snapshot === snapshot) try {
         const verified = await verifyBusinessRecovery(binding, task, snapshot, changed, execution, {
           scenarios: recovered.scenarios.map(({ run_id, ...mapping }) => mapping), additional_paths: recovered.additional_paths, supporting_edits: recovered.supporting_edits,
-        }, recovered);
+        }, recovered, selected);
         if (verified.fingerprint === recovered.fingerprint) return { state: "checked" as const, required: true, recovery: recoveryReference(recovered) };
       } catch (error) {
         return { state: "missing" as const, required: true, recovery: { ...await describeRecovery(),
@@ -122,7 +121,7 @@ export async function businessPlanReview(binding: WorktreeBinding, task: Task, s
   const all = [...loaded.models, ...loaded.reviewCandidates];
   const issues = await businessPlanIssues(binding, task, record, knowledge, all);
   const boundary = await businessBoundary(binding, task, record, changed);
-  const scenarios = await behaviorReview(files, task, record, execution, snapshot);
+  const scenarios = await behaviorReview(files, task, record, execution, snapshot, selected);
   const passed = !issues.length && boundary.state === "checked" && scenarios.every(item => item.state === "passed");
   // 业务计划会主动修改部分依据；给出排障入口即可，实际门槛继续使用已有计划和命名测试。
   const pending = knowledge.rule_reviews;

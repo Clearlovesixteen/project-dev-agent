@@ -360,6 +360,18 @@ test("更新后一次取得真实紧凑审查，保留阻塞项与待修状态�
   assert.equal(full.recorded_task.id, task.id); assert.equal(full.recorded_task.review, undefined);
   assert.equal(compact.review_snapshot, review.data.review_snapshot);
   assert.equal(full.review_snapshot, compact.review_snapshot);
+  // 保存后附带的审查与单独读取复用同一证据分类，轻量续接不能签发它。
+  const coverage = full.quality.acceptance_coverage;
+  assert.equal(coverage.total, task.acceptance_criteria.length);
+  assert.equal(coverage.items[0].acceptance_id, "auth");
+  assert.deepEqual(compact.quality.acceptance_coverage, review.data.quality.acceptance_coverage);
+  assert.equal(compact.quality.acceptance_coverage.gap_count, coverage.gap_count);
+  assert.equal(compact.quality.acceptance_coverage.items, undefined);
+  assert.equal(full.recorded_task.acceptance_coverage, undefined);
+  const resume = (await s.call("task_check", { mode: "resume", task_id: task.id })).data as any;
+  assert.equal(resume.quality_checked, false);
+  assert.equal(resume.quality, undefined);
+  assert.equal(resume.review_snapshot, undefined);
   assert.deepEqual(compact.recovery_actions, full.recovery_actions);
   assert.deepEqual(compact.blockers.map((i: any) => i.code), full.blockers.map((i: any) => i.code));
   assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length);

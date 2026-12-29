@@ -6,7 +6,8 @@ test("高频业务校验错误提供明确的恢复工具和下一步", () => {
   const cases = [
     ["BUSINESS_ASSESSMENT_REQUIRED", "record_business_assessment", "task_update"],
     ["BUSINESS_PLAN_SCENARIO", "record_business_plan", "task_update"],
-    ["VALIDATION_RUN_INVALID", "rerun_validation", "terminal"],
+    ["VALIDATION_RUN_INVALID", "verify_validation_record", "task_check"],
+    ["BUSINESS_SCENARIO_REQUIRED", "review_business_scenarios", "task_check"],
     ["BUSINESS_DELTA_BINDINGS", "refresh_model_bindings", "project_context"],
     ["PROJECT_MODEL_BINDING_SOURCE", "refresh_model_bindings", "project_context"],
   ] as const;

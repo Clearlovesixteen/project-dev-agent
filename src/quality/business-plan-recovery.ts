@@ -12,7 +12,8 @@ import { businessDeltaReview, businessDeltaScenarios } from "./business-deltas.j
 import { assertRequirementReview } from "./requirement-review.js";
 import { assertBusinessAcceptance } from "./review.js";
 import { behaviorFiles } from "./behavior-execution.js";
-import { readValidationRun } from "./validation-store.js";
+import type { ValidationRun } from "./validation-contracts.js";
+import { reviewRunReader } from "./validation-store.js";
 import type { validationReview } from "./validation-review.js";
 import { BusinessRecoveryRecord, type BusinessRecoveryInput } from "./business-recovery-contracts.js";
 import { reviewRecoveryBoundary } from "./business-recovery-boundary.js";
@@ -65,9 +66,9 @@ async function scenarioAcceptances(binding: WorktreeBinding, task: Task, snapsho
 }
 
 /** 每个映射必须命中本任务、本工作树、当前快照上的唯一命名测试；不接受调用方填报的运行结果。 */
-async function scenarioProofs(binding: WorktreeBinding, task: Task, snapshot: string, execution: Execution, input: BusinessRecoveryInput, required: Set<string>) {
+async function scenarioProofs(binding: WorktreeBinding, task: Task, snapshot: string, execution: Execution, input: BusinessRecoveryInput, required: Set<string>, selected?: ReadonlyMap<string, ValidationRun>) {
   const plan = task.validation_plans?.at(-1), files = new ProjectFiles(binding.root);
-  const cache = new Map<string, ReturnType<typeof readValidationRun>>();
+  const loadRun = reviewRunReader(files, task.id, selected);
   const seen = new Set<string>(), tests = new Map<string, Set<number | undefined>>(), proofs = [];
   for (const scenario of input.scenarios) {
     const { acceptance_id, test_file, test_name, check_id } = scenario;
@@ -77,9 +78,7 @@ async function scenarioProofs(binding: WorktreeBinding, task: Task, snapshot: st
       || !check.acceptance_ids.includes(acceptance_id) || !behaviorFiles(check).includes(test_file))
       pending("每个业务场景须关联已通过的命名检查，检查计划应包含对应验收项和测试文件。", { acceptance_id, check_id });
     seen.add(acceptance_id);
-    let saved = cache.get(runId);
-    if (!saved) { saved = readValidationRun(files, task.id, runId); cache.set(runId, saved); }
-    const run = await saved;
+    const run = await loadRun(runId);
     if (run.task_id !== task.id || run.repo_identity !== binding.repo_identity || run.worktree_path !== binding.root || run.id !== runId
       || run.check_id !== check_id || run.state !== "passed" || run.start_snapshot !== snapshot || run.end_snapshot !== snapshot
       || !run.behavior || run.behavior.adapter !== check.behavior_report)
@@ -94,7 +93,7 @@ async function scenarioProofs(binding: WorktreeBinding, task: Task, snapshot: st
 
 /** 事后复核只证明原任务当前差异、来源与验收。它不会产生写权限，也不会补写开工计划。 */
 export async function verifyBusinessRecovery(binding: WorktreeBinding, task: Task, snapshot: string, changed: string[],
-  execution: Execution, input: BusinessRecoveryInput, previous?: BusinessRecoveryRecord) {
+  execution: Execution, input: BusinessRecoveryInput, previous?: BusinessRecoveryRecord, selected?: ReadonlyMap<string, ValidationRun>) {
   if (task.business_plans?.length || !changed.length || task.workspace_baseline?.merge_recovery)
     throw new AppError("BUSINESS_RECOVERY_NOT_APPLICABLE", "事后复核用于原工作树已有实现差异且首次计划缺失的开发任务。");
   if (execution.state !== "checked" || !execution.checks.length) pending("先在当前快照通过保存的验证计划。");
@@ -116,7 +115,7 @@ export async function verifyBusinessRecovery(binding: WorktreeBinding, task: Tas
       || !reviewed.has(edit.path) || edit.acceptance_ids.some(id => !acceptedIds.has(id));
   })) pending("请阅读符号外的实际差异，逐项填写 supporting_edits 的两端指纹、理由及对应验收。", { supporting_edits_required: boundary.supporting });
   await assertRequirementReview(binding, task, boundary.verifiedBases);
-  const scenarios = await scenarioProofs(binding, task, snapshot, execution, input, await scenarioAcceptances(binding, task, snapshot));
+  const scenarios = await scenarioProofs(binding, task, snapshot, execution, input, await scenarioAcceptances(binding, task, snapshot), selected);
   const evidence_fingerprint = hash([task.id, task.repo_identity, task.worktree_path, task.baseline_head, task.workspace_baseline?.snapshot,
     snapshot, changed, task.requirement_sources, task.business_assessment, task.acceptance_criteria, task.change_items,
     activeBusinessDeltas(task).map(delta => delta.fingerprint), execution.plan_version, execution.checks.map(item => [item.id, item.run_id]), scenarios, additional, supporting]);

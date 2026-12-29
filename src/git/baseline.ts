@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { AppError } from "../domain/error.js";
 import type { Task } from "../domain/task.js";
 import { assertObjectId, gitLine, readGit } from "./command.js";
+import { probeWorktree } from "./worktree-probe.js";
 import { assertMergeRecovery } from "./merge-recovery.js";
 
 export interface WorktreeBinding {
@@ -37,7 +38,13 @@ async function currentBranch(root: string): Promise<string | null> {
   return reference.slice("refs/heads/".length);
 }
 
+/** 对外仍只返回四个绑定字段，Git 私有目录仅在登记检查内部使用。 */
 export async function bindWorktree(project: string): Promise<WorktreeBinding> {
+  return (await inspectWorktree(project)).binding;
+}
+
+/** 工作树登记和普通绑定共用同一套根目录、仓库身份及 HEAD 核验。 */
+export async function inspectWorktree(project: string, expectedBranch?: string | null): Promise<{ binding: WorktreeBinding; gitDir?: string }> {
   if (!isAbsolute(project)) throw new AppError("PROJECT_PATH_INVALID", "工作树路径必须是绝对路径");
   let root: string;
   try {
@@ -47,11 +54,13 @@ export async function bindWorktree(project: string): Promise<WorktreeBinding> {
     throw new AppError("PROJECT_PATH_INVALID", "工作树路径必须指向已存在的目录");
   }
 
+  const snapshot = await probeWorktree(root, expectedBranch);
   let topLevel: string;
   let commonDirectory: string;
   try {
     // 普通路径用一次 Git 调用取得工作树与共享目录；包含换行的路径分别查询，避免误切分。
-    const directories = gitLine((await readGit(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])).stdout).split("\n");
+    const directories = snapshot ? [snapshot.top, snapshot.common]
+      : gitLine((await readGit(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])).stdout).split("\n");
     const paths = directories.length === 2 ? directories : await Promise.all(
       ["--show-toplevel", "--git-common-dir"].map(async flag =>
         gitLine((await readGit(root, ["rev-parse", "--path-format=absolute", flag])).stdout)));
@@ -63,8 +72,12 @@ export async function bindWorktree(project: string): Promise<WorktreeBinding> {
     throw new AppError("WORKTREE_ROOT_REQUIRED", "请指定 Git 工作树的根目录，不能使用其内部子目录");
   }
 
+  if (snapshot) return {
+    binding: { root, repo_identity: commonDirectory, head: snapshot.head, branch: snapshot.branch },
+    gitDir: snapshot.gitDir,
+  };
   const head = await readWorktreeHead(root);
-  return { root, repo_identity: commonDirectory, head, branch: await currentBranch(root) };
+  return { binding: { root, repo_identity: commonDirectory, head, branch: await currentBranch(root) } };
 }
 
 export async function assertClean(binding: WorktreeBinding): Promise<void> {
@@ -86,9 +99,15 @@ export async function assertStateIgnored(binding: WorktreeBinding): Promise<void
 }
 
 export async function assertBaseline(binding: WorktreeBinding, task: Task): Promise<void> {
-  const current = await bindWorktree(binding.root);
-  if (task.worktree_path !== binding.root || task.repo_identity !== binding.repo_identity
-    || current.root !== binding.root || current.repo_identity !== binding.repo_identity) {
+  // 写前及执行结束时不能使用早先的绑定快照，仍要重新校验仓库与分支。
+  await bindTaskBaseline(binding.root, task, binding);
+}
+
+/** 需要任务位置的查询直接取得刚核验的绑定，不先做一次无用途的完整绑定。 */
+export async function bindTaskBaseline(root: string, task: Task, expected?: WorktreeBinding): Promise<WorktreeBinding> {
+  const { binding: current } = await inspectWorktree(root, task.baseline_branch);
+  if (task.worktree_path !== current.root || task.repo_identity !== current.repo_identity
+    || (expected && (current.root !== expected.root || current.repo_identity !== expected.repo_identity))) {
     throw new AppError("TASK_BINDING_MISMATCH", "该任务属于其他仓库或工作树");
   }
   if (current.branch !== task.baseline_branch) {
@@ -98,7 +117,7 @@ export async function assertBaseline(binding: WorktreeBinding, task: Task): Prom
   if (task.baseline_head === null) {
     if (!task.workspace_baseline || task.workspace_baseline.merge_recovery)
       throw new AppError("BASELINE_UNAVAILABLE", "无提交任务需要完整的工作区初始快照");
-    return;
+    return current;
   }
   assertObjectId(task.baseline_head);
   if (current.head === null) throw new AppError("BASELINE_UNAVAILABLE", "任务的提交基线已不可用，请核对当前仓库");
@@ -106,7 +125,7 @@ export async function assertBaseline(binding: WorktreeBinding, task: Task): Prom
   if (task.baseline_head !== current.head) {
     let result;
     try {
-      result = await readGit(binding.root, ["merge-base", "--is-ancestor", task.baseline_head, current.head], [1]);
+      result = await readGit(current.root, ["merge-base", "--is-ancestor", task.baseline_head, current.head], [1]);
     } catch {
       throw new AppError("BASELINE_UNAVAILABLE", "当前仓库中无法读取任务开始时的提交");
     }
@@ -115,4 +134,5 @@ export async function assertBaseline(binding: WorktreeBinding, task: Task): Prom
     }
   }
   if (task.workspace_baseline?.merge_recovery) await assertMergeRecovery(current, task.workspace_baseline.merge_recovery);
+  return current;
 }

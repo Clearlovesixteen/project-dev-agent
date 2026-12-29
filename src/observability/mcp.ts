@@ -5,7 +5,7 @@ import { DiagnosticWriter, observeTool } from "./writer.js";
 import { currentInteraction, Interaction, interactionStorage, type InteractionContext } from "../workflow/interaction.js";
 import { ContextReceipts } from "../context/receipts.js";
 import { bestEffort } from "../runtime/best-effort.js";
-import { ParticipationStore } from "../workflow/participation.js";
+import { needsParticipation, ParticipationStore } from "../workflow/participation.js";
 import { bindWorktree } from "../git/index.js";
 import { implementationContextReady } from "../context/implementation-status.js";
 import { z } from "zod";
@@ -60,10 +60,11 @@ export function instrumentMcp(server: McpServer, home?: string) {
           }) : await invoke();
         // 修改前检查的本地状态不属于遥测。关闭诊断仍维护它；更新失败须明确说明，
         // 但不能把已成功的业务写入改成 error，诱使调用方重复执行已完成的动作。
-        if (raw && typeof raw === "object" && "project" in raw && typeof raw.project === "string" && interaction
-          && ["project_context", "task_open", "task_update", "task_check"].includes(name)) {
+        if (raw && typeof raw === "object" && "project" in raw && typeof raw.project === "string" && interaction) {
           const envelope = result as { structuredContent?: { outcome?: string; data?: Record<string, unknown>; diagnostics?: { code: string; message: string }[] }; content?: { type: string; text?: string }[] };
-          if (envelope.structuredContent && envelope.structuredContent.outcome !== "error") {
+          // 入口项目校验始终执行。只有确实会更新参与记录时，才在工具完成后重新确认所属分支。
+          if (envelope.structuredContent && envelope.structuredContent.outcome !== "error"
+            && needsParticipation(name, envelope.structuredContent.data)) {
             try {
               const binding = await bindWorktree(raw.project);
               await new ParticipationStore(home).observedTool(binding.root, interaction, binding.branch, name, envelope.structuredContent);

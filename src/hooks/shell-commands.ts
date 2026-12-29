@@ -12,7 +12,20 @@ const POWERSHELL_READ = new Set(["get-content", "get-childitem", "get-item", "ge
 const WRITE = new Set(["rm", "mv", "cp", "mkdir", "rmdir", "touch", "tee", "truncate", "dd", "patch", "chmod", "chown",
   "set-content", "add-content", "out-file", "remove-item", "move-item", "copy-item", "new-item", "rename-item", "set-item", "clear-content"]);
 
-function gitCommand(args: string[]): CommandClass {
+/** 只认静态引用与工作树内的字面路径，避免把引用选项、通配符、重定向或其他仓库当作展示参数。 */
+function inventoryRead(action: string, rest: string[], dialect: ShellDialect) {
+  const reference = (value: string | undefined) => !!value && !value.includes("..") &&
+    value.split("/").every(part => /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u.test(part) && !part.endsWith(".") && !part.endsWith(".lock"));
+  // 标签创建、删除和编辑都与列表共用子命令。仅允许纯列表或按一个固定名称过滤。
+  if (action === "tag") return rest[0] === "--list" && (rest.length === 1 || rest.length === 2 && reference(rest[1]));
+  if (rest[0] !== "-r" || rest[1] !== "--name-only" || !reference(rest[2])) return false;
+  const path = rest[3] === "--" && rest.length === 5 ? rest[4] : rest.length === 4 ? rest[3] : undefined;
+  if (!path || path.startsWith("-") || dialect === "posix" && path.includes("\\")) return false;
+  // 允许目录末尾的单个分隔符。空目录、绝对路径、双分隔符与父目录仍不能通过。
+  return path.replace(/[\\/]$/, "").split(/[\\/]/).every(part => !!part && part !== ".." && /^[\p{L}\p{N}_. -]+$/u.test(part));
+}
+
+function gitCommand(args: string[], dialect: ShellDialect, localInventory: boolean): CommandClass {
   let index = 0;
   while (index < args.length) {
     const option = args[index]!;
@@ -23,6 +36,8 @@ function gitCommand(args: string[]): CommandClass {
   const action = args[index], rest = args.slice(index + 1), options = rest.slice(0, rest.indexOf("--") < 0 ? rest.length : rest.indexOf("--"));
   if (!action || action.startsWith("-")) return "unknown";
   if (options.some(arg => /^(?:--output|--ext-diff|--textconv|--no-index|--exec)(?:=|$)/.test(arg))) return "unknown";
+  if (action === "ls-tree" || action === "tag")
+    return localInventory && index === 0 && inventoryRead(action, rest, dialect) ? "read_only" : "unknown";
   if (["fetch", "pull", "switch", "worktree"].includes(action) || action === "checkout" && ["-b", "-B"].includes(rest[0] ?? "")) return "management";
   // 日志排查会在指定的 Git 目录列出引用；只接收引用过滤条件和明确的展示选项。
   if (action === "for-each-ref")
@@ -57,7 +72,7 @@ function localProbe(name: string, args: string[]) {
 }
 
 /** 这里只核对少量已知能力与危险选项；未知程序、表达式和执行扩展仍交修改准备检查。 */
-export function commandCapability(words: ShellWord[], dialect: ShellDialect): CommandClass {
+export function commandCapability(words: ShellWord[], dialect: ShellDialect, localInventory = true): CommandClass {
   if (!words[0]) return "unknown";
   const name = programName(words[0].value), args = words.slice(1).map(word => word.value);
   // 参数引用不会改变选项含义，只有 -- 才能结束选项解析。
@@ -70,7 +85,7 @@ export function commandCapability(words: ShellWord[], dialect: ShellDialect): Co
     return args[index] === "plugin" || args[index] === "--version" ? "management" : "unknown";
   }
   if (["node", "npm", "pnpm", "yarn", "git"].includes(name) && ["--version", "-v"].includes(args[0] ?? "")) return "read_only";
-  if (name === "git") return gitCommand(args);
+  if (name === "git") return gitCommand(args, dialect, localInventory && ["git", "git.exe"].includes(words[0].value));
   if (dialect === "posix" && words[0].value === name && localProbe(name, args)) return "read_only";
   // 目录用量统计与把归档成员打印到 stdout 均无须写入任务；其他解压模式仍交给写入检查。
   if (dialect === "posix" && name === "du")

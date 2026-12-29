@@ -22,7 +22,8 @@ export async function createGitFixture(): Promise<GitFixture> {
     return {
       root,
       ...sample,
-      cleanup: () => rm(root, { recursive: true, force: true }),
+      // 进程结束时最后一批诊断可能正在归档，仅对临时目录的短时占用作有界重试。
+      cleanup: () => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 60 }),
     };
   } catch (error) {
     await rm(root, { recursive: true, force: true });

@@ -1,3 +1,6 @@
+import { acceptanceCoverage } from "./quality/acceptance-coverage.js";
+import { validationGuidance } from "./quality/validation-guidance.js";
+import type { ValidationRun } from "./quality/validation-contracts.js";
 import { prepareRequirementUpdate } from "./quality/requirement-update.js";
 import { verifyBusinessRecovery } from "./quality/business-plan-recovery.js";
 import { businessPlanRequired } from "./quality/business-plan-policy.js";
@@ -141,11 +144,16 @@ const reviewBlockerHistory = new Map<string, { signature: string; count: number;
 /** task_check 每次由 MCP 请求创建服务实例，因此重复检查状态放在进程级短期缓存。
  * 只记录任务和阻塞码，不保存需求、源码或命令内容；状态改变或两分钟后自动重置。
  */
-function reviewRetryState(project: string, taskId: string, snapshot: string, blockers: ReviewBlocker[]) {
-  if (!blockers.length) return { repeated: false, count: 0 };
+function reviewRetryState(project: string, taskId: string, snapshot: string, blockers: ReviewBlocker[],
+  revision: number, execution: Awaited<ReturnType<typeof validationReview>>) {
   const now = Date.now();
   const key = `${project}\u0000${taskId}`;
-  const signature = JSON.stringify([snapshot, blockers.map(({ code, stage, details }) => [code, stage, details])]);
+  if (!blockers.length) {
+    reviewBlockerHistory.delete(key);
+    return { repeated: false, count: 0 };
+  }
+  // 任务修订或执行证据变化后可再次审查。短时重复提示不授予任何权限，也不视作实际修复。
+  const signature = JSON.stringify([snapshot, revision, execution.checks.map(item => [item.id, item.state, item.run_id]), blockers.map(({ code, stage, details }) => [code, stage, details])]);
   const prior = reviewBlockerHistory.get(key);
   const current = prior && prior.expiresAt > now && prior.signature === signature
     ? { signature, count: prior.count + 1, expiresAt: now + 120_000 }
@@ -158,7 +166,7 @@ function reviewRetryState(project: string, taskId: string, snapshot: string, blo
   return {
     repeated: current.count >= 2,
     count: current.count,
-    ...(current.count >= 2 ? { instruction: "不要重复提交相同 task_check；按 recovery_actions 一次性修复全部阻塞项，完成后再检查。" } : {}),
+    ...(current.count >= 2 ? { instruction: "状态和证据未变化，停止重复检查。优先处理可执行的 recovery_actions，前提未恢复时保留阻塞并继续独立项。" } : {}),
   };
 }
 
@@ -176,6 +184,7 @@ function reviewBlockers(input: {
   missingScenarios: string[];
   staleBusiness: string[];
   executionCode?: string;
+  execution: Awaited<ReturnType<typeof validationReview>>;
   deltaCode?: string;
   policyCodes: string[];
   missingChangeItems: boolean;
@@ -188,8 +197,8 @@ function reviewBlockers(input: {
   const blockers: ReviewBlocker[] = [];
   const add = (blocker: ReviewBlocker) => blockers.push(blocker);
   if (input.outdated) add({
-    code: "REVIEW_STALE", stage: "snapshot", action: "refresh_review", tool: "task_check",
-    message: "当前代码已不同于既有审查快照；先在当前快照重新核验受影响条目。",
+    code: "REVIEW_STALE", stage: "snapshot", action: "refresh_review", tool: "task_update",
+    message: "按本次已返回的 review_snapshot 核对 stale_evidence。完成实际核验后只在 reviewed_ids 列出已复核项，保留原集合。",
   });
   if (input.basisCode) add({
     code: input.basisCode, stage: "implementation_basis", action: input.basisCode === "IMPLEMENTATION_BASIS_REQUIRED" ? "record_implementation_basis" : "review_implementation_basis",
@@ -212,16 +221,17 @@ function reviewBlockers(input: {
     code: input.businessPlanCode, stage: "business_plan", action: "review_late_business_plan", tool: "task_update",
     message: "在原任务核对本次差异、来源和验收，执行每个业务场景对应的命名测试，再单独提交 review_snapshot 和 business_plan_recovery。",
   });
+  else if (input.businessPlanCode === "BUSINESS_SCENARIO_REQUIRED") add({
+    code: input.businessPlanCode, stage: "business_plan", action: "review_business_scenarios",
+    ...(input.executionCode ? { details: { blocked_by: input.executionCode } } : {}),
+    message: "先恢复缺失的验证结果。已有运行时核对命名场景、用例名称、跳过状态和报告指纹，不重复补写有效计划。",
+  });
   else if (input.businessPlanCode) add({
     code: input.businessPlanCode, stage: "business_plan", action: "record_business_plan", tool: "task_update",
     message: "业务计划缺少原文、影响范围或命名场景映射；先补齐 business_plan，再继续验收。",
   });
   if (input.executionCode) add({
-    code: input.executionCode, stage: "validation", action: input.executionCode === "VALIDATION_PLAN_REQUIRED" ? "record_validation_plan" : "run_validation",
-    tool: input.executionCode === "VALIDATION_PLAN_REQUIRED" ? "task_update" : "terminal",
-    message: input.executionCode === "VALIDATION_PLAN_REQUIRED"
-      ? "当前任务没有可执行的验证计划；先保存 validation_plan。"
-      : "验证计划尚未取得当前快照上的真实执行结果；按计划运行 validation，再回传 run_id。",
+    code: input.executionCode, stage: "validation", ...validationGuidance(input.execution),
   });
   if (input.deltaCode) add({
     code: input.deltaCode, stage: "business_delta", action: "review_business_delta", tool: "project_model_apply",
@@ -1149,14 +1159,16 @@ export class TaskService {
       const stale = staleReviews(task, snapshot),
         outdated = Object.values(stale).some((ids) => ids.length);
       // 同一快照上的独立只读检查分组执行，限制并发。业务计划必须使用真实验证结果。
+      // 生命周期仅限本次审查，既不写入任务，也不在相邻请求间共享。
+      const selectedRuns = new Map<string, ValidationRun>();
       const [reuse, implementation, execution] = await Promise.all([
         requestReuseReview(this.binding, task, changed),
         implementationBasisReview(this.binding, task, snapshot),
-        validationReview(this.binding, task, snapshot, changed),
+        validationReview(this.binding, task, snapshot, changed, selectedRuns),
       ]);
       const nextActions = implementationReviewActions(implementation);
       const [businessPlan, businessDelta, feedback] = await Promise.all([
-        businessPlanReview(this.binding, task, snapshot, changed, execution),
+        businessPlanReview(this.binding, task, snapshot, changed, execution, selectedRuns),
         businessDeltaReview(this.binding, task, snapshot),
         feedbackReview(this.binding, task, snapshot),
       ]);
@@ -1245,7 +1257,7 @@ export class TaskService {
         ...(basisCode ? { basisCode } : {}),
         ...(reuseCode ? { reuseCode } : {}),
         ...(businessPlanCode ? { businessPlanCode } : {}),
-        ...(executionCode ? { executionCode } : {}),
+        execution, ...(executionCode ? { executionCode } : {}),
         ...(deltaCode ? { deltaCode } : {}),
         policyCodes, missingChangeItems: task.change_items.length === 0,
         pending, acceptance, validations, unexpected, nextActions,
@@ -1253,7 +1265,9 @@ export class TaskService {
       const recoveryActions = blockers.filter(item => !item.details?.blocked_by).map(({ code, stage, action, tool, message, details }) => ({
         code, stage, action, ...(tool ? { tool } : {}), instruction: message, ...(details ? { details } : {}),
       }));
-      const retryState = reviewRetryState(this.binding.root, task_id, snapshot, blockers);
+      const retryState = reviewRetryState(this.binding.root, task_id, snapshot, blockers, task.revision, execution);
+      // 判定与恢复动作均已确定。证据摘要仅解释缺口，不参与审查、关闭或发布判断。
+      const coverage = acceptanceCoverage({ task, snapshot, execution, businessPlan, businessDelta, requirements, staleBusiness, checks });
       return {
         outcome: reviewed ? "ok" : "incomplete",
         code: checkCode,
@@ -1284,6 +1298,7 @@ export class TaskService {
           retry_state: retryState,
           quality: {
             ...quality,
+            acceptance_coverage: coverage,
             reuse,
             implementation,
             execution,

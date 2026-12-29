@@ -6,9 +6,8 @@ import { ParticipationStore } from "../workflow/participation.js";
 import { Interaction, interactionOwner, isTaskCollaborator, type InteractionContext } from "../workflow/interaction.js";
 import { checkWriteReferences } from "../quality/implementation-basis.js";
 import { denyWrite, type NativeHookInput } from "./contracts.js";
-import { projectTool, toolArguments, toolCommandDecision, writeKind } from "./tool-policy.js";
+import { projectTool, toolArguments, inspectTool } from "./tool-policy.js";
 import { mergeRecoveryWrite, savedValidation } from "./merge-recovery-gate.js";
-import { singleCommand, shellDialect } from "./shell-policy.js";
 import type { DiagnosticContext } from "../observability/diagnostic-context.js";
 import { diagnosticAction, diagnosticCause } from "./diagnostic-context.js";
 import { modificationScope } from "../quality/business-plan.js";
@@ -46,15 +45,18 @@ export function nativeToolIdentity(input: NativeHookInput, project: string, inte
 
 /** 原生工具检查只读项目状态；不替用户运行脚本、修改代码、终止任务或扩大工作范围。 */
 export async function checkProjectWrite(input: NativeHookInput, binding: WorktreeBinding, interaction: InteractionContext, home: string,
-  pluginRoot: string, diagnostic: DiagnosticContext, targets: readonly string[] = [], targetResolution: "known" | "unknown" | "not_applicable" = "not_applicable"): Promise<{ output: Record<string, unknown>; reason: string; ready: boolean; task?: string; coverage?: "observed" | "partial" }> {
-  const kind = writeKind(input, pluginRoot);
+  pluginRoot: string, diagnostic: DiagnosticContext, targets: readonly string[] = [], targetResolution: "known" | "unknown" | "not_applicable" = "not_applicable",
+  analysis = inspectTool(input, pluginRoot)): Promise<{ output: Record<string, unknown>; reason: string; ready: boolean; task?: string; coverage?: "observed" | "partial" }> {
+  const kind = analysis.kind;
   if (!kind) return { output: {}, reason: "READ_ONLY_OR_UNSUPPORTED", ready: false };
-  const uncertain = toolCommandDecision(input)?.classification === "unknown"
+  const uncertain = analysis.decision?.classification === "unknown"
     ? "当前复杂命令尚不能可靠确认是否只读。仅需阅读时，保持原意拆分为可判定的读取步骤；实际修改仍须完成准备。" : "";
   let observedTask: string | undefined;
   const stop = (reason: string, instruction: string) => {
-    diagnostic.decision = "deny"; diagnostic.required_action = reason === "TASK_BINDING_REQUIRED" && diagnostic.task_state === "not_bound" ? "check_task" : diagnosticAction(reason);
-    return { output: denyWrite(`Project Dev Agent：${uncertain}${instruction}\nproject=${binding.root}；使用宿主当前 interaction 补齐对应步骤后重试。`), reason, ready: false, ...(observedTask ? { task: observedTask } : {}) };
+    diagnostic.decision = "deny";
+    diagnostic.required_action = reason === "TASK_BINDING_REQUIRED" && diagnostic.task_state === "not_bound" ? "check_task"
+      : reason === "TASK_TURN_REVIEW_REQUIRED" && !interaction.turn_id ? "review_runtime" : diagnosticAction(reason);
+    return { output: denyWrite(`Project Dev Agent：${uncertain}${instruction}\nproject=${binding.root}。再次遇到同一提示且条件没变化时，停止原样重试。`), reason, ready: false, ...(observedTask ? { task: observedTask } : {}) };
   };
   diagnostic.stage = "state";
   try { await assertStateIgnored(binding); }
@@ -80,23 +82,31 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
     const contributor = !task.workspace_baseline?.merge_recovery && isTaskCollaborator(task, interaction);
     const otherOwner = !contributor && task.owner && (task.owner.session_id !== owner.session_id || task.owner.actor_id !== owner.actor_id);
     diagnostic.task_state = !task.owner ? "unowned" : otherOwner ? "other_owner" : "owned";
-    if (otherOwner) return stop("TASK_SESSION_MISMATCH", "本分支任务属于另一聊天。保留原任务；使用独立工作树，或由原会话显式挂起任务后再开始，不能自动中止或接管。");
+    // 归属只代表已登记身份，不能推断对方正在编辑，也不能替用户决定开新工作树。
+    if (otherOwner) return stop("TASK_SESSION_MISMATCH",
+      `本分支任务属于另一聊天（任务 ${task.id}）。先核对是否延续原需求。续作请回原会话，独立需求再确认是否另用工作树或由原会话挂起。不得自动接管或新建工作树。`);
   } else if (task === undefined) diagnostic.task_state = "missing";
   if (!state || diagnostic.context_state !== "ready") {
     diagnostic.stage = "context";
-    const explanation = { missing: "当前工作树尚无实现依据查询。", expired: "当前工作树的实现依据查询已过期。",
+    const explanation = { missing: "当前工作树、分支和执行者没有有效的实现依据查询记录。", expired: "当前工作树的实现依据查询已过期。",
       not_ready: "当前工作树的实现依据查询尚未返回可用的项目结构。" }[diagnostic.context_state as "missing" | "expired" | "not_ready"];
-    return stop("CONTEXT_QUERY_REQUIRED", `${explanation ?? ""}修改前请用本工作树调用 project_context 并阅读 implementation_context；索引缺失或过期时先运行 project_scan。`);
+    // 详情查询不会签发实现依据，避免反复查询同一个模型或重复全仓扫描。
+    return stop("CONTEXT_QUERY_REQUIRED", `${explanation ?? ""}用当前会话在本工作树调用 project_context，传入目标 paths 并核对 implementation_context。仅索引缺失或过期才 project_scan。已查询时先核对目录、分支和执行者，模型详情查询不能代替实现依据。`);
   }
-  if (!task) return stop("TASK_BINDING_REQUIRED", "本分支没有活跃任务。先 task_open 保存本次需求、验收和项目实现依据，再记录关联修改清单。");
-  if (state.task_id !== task.id) { diagnostic.task_state = "not_bound"; return stop("TASK_BINDING_REQUIRED", "本会话尚未核对当前任务。相关任务用 task_check(mode:\"resume\") 恢复；新需求不得直接沿用不相关任务。"); }
+  if (!task) return stop("TASK_BINDING_REQUIRED", "本分支没有活跃任务。用 task_open 保存需求、验收和实现依据。若已明确要求处理当前合并冲突，使用 task_kind=merge_recovery，不能重复创建普通任务。");
+  if (state.task_id !== task.id) {
+    diagnostic.task_state = "not_bound";
+    return stop("TASK_BINDING_REQUIRED", `本会话尚未核对当前任务。若延续同一需求，用 task_check(task_id="${task.id}", mode="resume") 关联当前任务。独立需求不得直接沿用。`);
+  }
   // 子执行者必须有自己的项目依据和本轮确认，写入限定为主任务已登记的文件。
   if (isTaskCollaborator(task, interaction) && (targetResolution !== "known" || !targets.length))
     return stop("WRITE_TARGET_UNKNOWN", "协作执行者只能修改主任务已登记的明确文件。动态命令、验证和任务管理交由主会话执行。");
   diagnostic.stage = "turn";
   if (!interaction.turn_id || state.last_turn !== interaction.turn_id) {
     diagnostic.task_state = "not_confirmed_this_turn";
-    return stop("TASK_TURN_REVIEW_REQUIRED", "本轮尚未核对任务。继续同一需求先 task_check(mode:\"resume\")；范围变化重新查询 project_context 并更新影响清单，独立需求另建任务。");
+    // 宿主未提供轮次时，重复续接无法补出可信身份。
+    if (!interaction.turn_id) return stop("TASK_TURN_REVIEW_REQUIRED", "宿主未提供本轮 turn_id。请核对钩子运行环境，恢复宿主轮次后再继续。不能自行填写轮次或反复续接。");
+    return stop("TASK_TURN_REVIEW_REQUIRED", "本轮尚未核对任务。继续同一需求先 task_check(mode=\"resume\")。范围变化时重新查询 project_context 并更新影响清单。");
   }
   diagnostic.stage = "baseline";
   try { await assertBaseline(binding, task); diagnostic.baseline_state = "valid"; }
@@ -112,10 +122,9 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
     const guidance = domainGuidance("task_update", "IMPLEMENTATION_REFERENCE_STALE", "", {});
     return stop("IMPLEMENTATION_REFERENCE_STALE", `实现依据来源已失效。待复核引用：${references.stale_ids?.join("、") ?? "当前依据"}。${guidance.instruction} 使用 task_update 追加 implementation_basis。`);
   }
-  const recoveryGate = await mergeRecoveryWrite(input, binding, task, pluginRoot, diagnostic, targets);
+  const recoveryGate = await mergeRecoveryWrite(input, binding, task, pluginRoot, diagnostic, targets, analysis);
   if (recoveryGate) return stop(recoveryGate.reason, recoveryGate.instruction);
-  const args = toolArguments(input);
-  const validation = kind === "shell" && savedValidation(singleCommand(args?.cmd ?? args?.command, shellDialect(input.cwd, args?.shell)), input, binding, task, pluginRoot);
+  const validation = kind === "shell" && savedValidation(analysis.words, input, binding, task, pluginRoot);
   const plan = task.business_plans?.at(-1);
   if (!validation && !plan && await businessPlanRequired(binding, task)) {
     const snapshot = await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline);
@@ -164,8 +173,8 @@ export async function checkProjectWrite(input: NativeHookInput, binding: Worktre
 }
 
 /** PostToolUse 只证明支持的工具返回了结果，既不等同于产生 Git 差异，也不等同于验收通过。 */
-export async function observeWriteResult(input: NativeHookInput, binding: WorktreeBinding, interaction: InteractionContext, home?: string, targets: readonly string[] = []) {
-  if (!writeKind(input) || !input.tool_use_id) return false;
+export async function observeWriteResult(input: NativeHookInput, binding: WorktreeBinding, interaction: InteractionContext, home?: string, targets: readonly string[] = [], analysis = inspectTool(input)) {
+  if (!analysis.kind || !input.tool_use_id) return false;
   if (inputStaging(input, targets)) return undefined;
   const store = new ParticipationStore(home), state = await store.read(binding.root, interaction, binding.branch);
   if (!state || state.branch !== binding.branch) return false;

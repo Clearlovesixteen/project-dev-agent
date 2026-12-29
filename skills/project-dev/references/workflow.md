@@ -18,7 +18,7 @@
 
 完成下面的项目准备后，**修改业务代码前**先执行本步骤。新建独立业务模块同样适用，不因目录尚不存在而跳过，也不把“没有业务模型/历史习惯”理解成可以自由另起基础设施。
 
-1. 调用 `project_context` 获取本次范围及 `implementation_context`。优先检查 `implementation_context.implementation_candidates` 的需求/符号命中、源码位置和真实调用示例；新目录无命中时仍检查项目级 `shared_entries`、`examples` 和适用的 `project_instructions`；没有候选时继续全局检索依赖入口、导出及调用方，不能直接认定项目没有封装。
+1. 同一轮、同一仓库与工作树、相同范围且来源仍有效时复用已有结果。新需求、切换工作树或范围变化时调用 `project_context` 获取本次范围及 `implementation_context`。优先检查 `implementation_context.implementation_candidates` 的需求/符号命中、源码位置和真实调用示例；新目录无命中时仍检查项目级 `shared_entries`、`examples` 和适用的 `project_instructions`；没有候选时继续全局检索依赖入口、导出及调用方，不能直接认定项目没有封装。
 2. **实际读取**适用的项目规范、至少一个现有相似业务模块、将复用的公共入口及其调用用法。返回文件路径或扫描完成不等于已经阅读。核对目录分层、导出方式、参数/返回类型、异常处理、注释，以及适用的状态/策略/适配等设计方式。新项目确无参考时说明事实并采用最小合理结构，不编造已有习惯。
 3. 从 `project_context(view:"compact").knowledge_context` 读取本次规则、历史候选与即时纠正。需要补齐标记为 `lookup_required` 的来源、核对争议或追查证据时，以相同任务关键词、模块和 `scope_paths` 一次调用 `knowledge_search`。历史尚未扫描或分析暂停时可依据当前源码继续。
 4. 将本次适用的用户要求、项目约定与默认约束归纳成少量具体实现选择；代码习惯不只指命名和格式，还包括职责、依赖方向、扩展方式和错误处理。通过 `task_open.implementation_basis` 记录实际原文引用及每项“约束 → 本次怎样实现 → 验收 ID”，再开始编码。已建任务用 `task_update` 追加，参数见[任务输入说明](task-inputs.md)。依据由 Agent 自动维护，不让用户填写新表单；简单改动只保留相关选择，不机械套用全部类别。
@@ -140,9 +140,13 @@ changed 必须绑定本项目新版模型 ID 和当前有效业务草案 ID，�
 
 ## 检查与结束
 
-调用 `task_check`，先检查 `quality.implementation`：逐项核对保存的约束和实现选择，相关验收必须有当前指纹下的真实证据。新任务缺失依据不能关闭；补录时已有代码改动会标为 `after_changes`，如实复核，不伪称编码前准备。旧任务 `legacy` 沿用原流程，可按需追加依据；不重建旧任务或伪造历史。再检查 `quality.feedback`、`quality.requirements`、`quality.business_assessment` 以及 `quality.execution` 的真实运行状态、`quality.business_delta` 的模型发布及场景状态，以及 `quality.reuse`、完整差异、待处理项、意外改动和 `stale_evidence`。代码再次变化后旧证据会失效；升级前缺少指纹的记录也需重新核验。变化路径只是覆盖线索，不证明需求已满足。解决相关遗漏；发现新问题时补充必要验证。再次对照 `quality.impact`、业务场景覆盖和 `obsolete_acceptance_ids`，区分未关联、待验证、规则待复核及旧场景失效。已经绑定的业务验收在规则或依据变化后需重新核验；关闭保护只核对显式采用的场景，不代表所有业务均被覆盖。
+保存进度无需附带完整审查。验收时优先使用刚保存成功的同任务、同修订、同快照且运行证据未变化的 `data.review`，已有有效结果时不要重复检查。保存后核验失败只补读审查，不能重放更新。运行前集中完成相关写入，已有同项运行先确认状态，共用端口、产物或测试数据时串行。不要为每次编辑重复运行整套检查。
 
-遇到 `IMPLEMENTATION_BASIS_REQUIRED` 或 `IMPLEMENTATION_BASIS_REVIEW_REQUIRED` 时，调用 `task_check` 一次并核对 `next_actions`。只有列出的失效引用需要更新，保存时将受影响的验收重开为 pending，保留仍有效的实现记录。之后按当前快照复核列出的验收项，提交对应证据，再关闭任务。
+先看 `quality.execution` 与 `recovery_actions`。当命令退出码与时效不一致，按 `stale_reason` 及 `next_step` 核对当前条件。快照变化先定位并发写入或生成文件，稳定后仅重验必要项一次。同因重复且无新证据时停止，继续独立项。遇到超时、环境问题、截断或运行上限，不盲目重试、改业务逻辑或删除历史。
+
+`quality.acceptance_coverage` 仅供提示，紧凑视图最多列三条缺口。缺口不引入新门槛。分别说明构建、命名用例、人工核验及实际观察的范围。测试名不能证明断言覆盖，截图不能证明请求次数，过期证据不可沿用。完整审查缺失或状态变化时调用 `task_check`，先检查 `quality.implementation`：逐项核对保存的约束和实现选择，相关验收必须有当前指纹下的真实证据。新任务缺失依据不能关闭；补录时已有代码改动会标为 `after_changes`，如实复核，不伪称编码前准备。旧任务 `legacy` 沿用原流程，可按需追加依据；不重建旧任务或伪造历史。再检查 `quality.feedback`、`quality.requirements`、`quality.business_assessment` 以及 `quality.execution` 的真实运行状态、`quality.business_delta` 的模型发布及场景状态，以及 `quality.reuse`、完整差异、待处理项、意外改动和 `stale_evidence`。代码再次变化后旧证据会失效；升级前缺少指纹的记录也需重新核验。变化路径只是覆盖线索，不证明需求已满足。解决相关遗漏；发现新问题时补充必要验证。再次对照 `quality.impact`、业务场景覆盖和 `obsolete_acceptance_ids`，区分未关联、待验证、规则待复核及旧场景失效。已经绑定的业务验收在规则或依据变化后需重新核验；关闭保护只核对显式采用的场景，不代表所有业务均被覆盖。
+
+遇到 `IMPLEMENTATION_BASIS_REQUIRED` 或 `IMPLEMENTATION_BASIS_REVIEW_REQUIRED` 时，直接核对已有审查的 `next_actions`，缺少当前结果才补查一次。只有列出的失效引用需要更新，保存时将受影响的验收重开为 pending，保留仍有效的实现记录。之后按当前快照复核列出的验收项，提交对应证据，再关闭任务。
 
 实际审查及验证使用当前快照。仅当用户明确要做效果评估时，在该次完整检查一起设置 `include_evaluation:true`。后续已保存的同一修订直接沿用；代码或依据变化再核验相应项目。
 

@@ -316,7 +316,7 @@ export function createServer(
     "task_check",
     {
       description:
-        "继续开发用 mode:'resume' 恢复任务归属与修订号。收尾时省略 mode 执行完整检查，返回 Git 差异、关联范围、实现依据、业务规则和真实验证记录。保留 review_snapshot 后实际核验，再用 task_update 保存。",
+        "继续开发用 mode:'resume' 恢复任务归属与修订号。收尾时省略 mode 执行完整检查，返回 Git 差异、关联范围、实现依据、业务规则和真实验证记录。已有同修订且状态未变的更新后审查时直接使用。按 recovery_actions 处理阻塞，quality.acceptance_coverage 只提示证据缺口。保留 review_snapshot 后实际核验，再用 task_update 保存。",
       inputSchema: TaskCheckInputSchema.safeExtend({ ...scope,
         response_view: z.enum(["compact", "full"]).optional().describe("compact 执行同等检查，返回阻塞项、缺失场景和验证记录。默认 full 包含历史任务"),
       }),

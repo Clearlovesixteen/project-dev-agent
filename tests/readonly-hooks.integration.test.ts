@@ -150,3 +150,18 @@ test("读取分类诊断挂起时仍有界放行，不影响本来允许的读�
     tool_input: { command: 'rg -n "load|invoke" src' } }, installed, s.home);
   assert.deepEqual(result, {}); assert.ok(performance.now() - started < 1000);
 });
+
+test("安装包钩子允许真实 Git 静态查询，拒绝同前缀的写入并保留另一会话任务", async t => {
+  const s = await setup(t);
+  // 实际运行只读命令核对夹具，带写入的反例仅交给钩子判定。
+  const result = await execute("git", ["ls-tree", "-r", "--name-only", "HEAD", "tests"], { cwd: s.fixture.path, env: s.env });
+  assert.match(result.stdout, /tests\/accounts\.test\.js/);
+  for (const command of ["git ls-tree -r --name-only HEAD tests", "git tag --list v0.16.7"])
+    assert.equal((await s.run(command)).hookSpecificOutput?.permissionDecision, undefined, command);
+  for (const command of ["git ls-tree -r --name-only HEAD tests > files.txt", "git tag --list && touch other", "git tag v0.16.7"]) {
+    const response = (await s.run(command)).hookSpecificOutput;
+    assert.equal(response?.permissionDecision, "deny", command);
+    assert.match(response.permissionDecisionReason, /本分支任务属于另一聊天/);
+  }
+  await s.unchanged();
+});

@@ -6,6 +6,7 @@ import { createGitFixture } from "./helpers/create-git-fixture.js";
 import { withImplementationBasis } from "./helpers/implementation-basis.js";
 import { bindWorktree } from "../src/git/index.js";
 import { TaskService } from "../src/task-service.js";
+import { ProjectFiles } from "../src/storage/project-files.js";
 import { TaskSchema } from "../src/domain/task.js";
 import {
   requirementReview,
@@ -346,4 +347,30 @@ test("原始需求来源不可被后续输入覆盖", async (t) => {
     ],
   });
   assert.equal(result.code, "REQUIREMENT_SOURCE_RESERVED");
+});
+
+test("共享原文在同一审查只读取一次，文档变化或来源不同不得借用旧结论", async t => {
+  const path = ".project-dev/local/requirements/prd.txt";
+  const s = await setup(t, [{ id: "prd", kind: "document", path, quote: "顶部机构切换" }], "interaction");
+  const first = s.task.acceptance_criteria[0]!;
+  const task = { ...s.task, acceptance_criteria: Array.from({ length: 100 }, (_, index) => ({ ...first, id: "goal-" + index })) };
+  const read = ProjectFiles.prototype.read;
+  let reads = 0;
+  t.mock.method(ProjectFiles.prototype, "read", function(this: ProjectFiles, file: string, max?: number) {
+    if (file === path) reads++;
+    return read.call(this, file, max);
+  });
+  assert.ok((await requirementReview(s.binding, task)).items.every(item => item.state === "pending"));
+  assert.equal(reads, 1);
+  await writeFile(join(s.f.path, path), "本次修订后需求引文已失效。");
+  assert.ok((await requirementReview(s.binding, task)).items.every(item => item.state === "source_unavailable"));
+  assert.equal(reads, 2);
+  // 同路径的另一个引用即使同时被读取，也必须独立验证各自保存的引文和指纹。
+  await writeFile(join(s.f.path, path), "顶部机构切换后清空旧仓选择。\n");
+  const original = task.requirement_sources!.find(source => source.input.id === "prd")!;
+  const other = { ...original, input: { ...original.input, id: "other", quote: "缺失的另一段要求" } };
+  const updated = { ...task, requirement_sources: [...task.requirement_sources!, other],
+    acceptance_criteria: [first, { ...first, id: "other", requirement_check: {kind:"interaction" as const,source_ids:["other"]} }] };
+  assert.deepEqual((await requirementReview(s.binding, updated)).items.map(i => i.state), ["pending", "source_unavailable"]);
+  assert.equal(reads, 4);
 });

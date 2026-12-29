@@ -4,7 +4,7 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { AppError } from "./domain/error.js";
-import { bindWorktree } from "./git/index.js";
+import { inspectWorktree } from "./git/baseline.js";
 import { decodeGitOutput, gitLine, readGit } from "./git/command.js";
 import { hasCode, ProjectFiles } from "./storage/project-files.js";
 import { Workspace } from "./workspace.js";
@@ -44,10 +44,12 @@ export async function inspectEnrolledProject(project: string) {
       throw new AppError("PROJECT_PATH_INVALID", "项目路径必须指向已存在的目录");
     throw error;
   }
-  const binding = await bindWorktree(workspace.root);
+  const { binding, gitDir: observedDirectory } = await inspectWorktree(workspace.root);
   const dotGit = join(binding.root, ".git"), stat = await lstat(dotGit);
   if (stat.isSymbolicLink()) throw unsafe();
-  const gitDir = await realpath(gitLine((await readGit(binding.root, ["rev-parse", "--absolute-git-dir"])).stdout));
+  // 快速路径已由 Git 返回私有目录，仍需核对真实路径，以及 linked worktree 的双向登记与指纹。
+  const gitDir = await realpath(observedDirectory
+    ?? gitLine((await readGit(binding.root, ["rev-parse", "--absolute-git-dir"])).stdout));
   let fingerprint: string | null = null;
   if (stat.isDirectory()) {
     // 普通仓库只承认其自身 .git，不能借 core.worktree 或别处的元数据扩大范围。

@@ -4,11 +4,13 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { readFile, writeFile, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { bindWorktree } from "../src/git/index.js";
 import { TaskService } from "../src/task-service.js";
 import { TaskSchema } from "../src/domain/task.js";
 import { runValidation } from "../src/quality/validation-runner.js";
+import { inspectValidationFinish } from "../src/quality/validation-freshness.js";
+import { reviewSnapshot } from "../src/git/review-snapshot.js";
 import { compactTaskReceipt } from "../src/tools/task-receipt.js";
 import { createGitFixture, fixtureProcessEnvironment } from "./helpers/create-git-fixture.js";
 import { withImplementationBasis } from "./helpers/implementation-basis.js";
@@ -42,6 +44,8 @@ test("CLI 执行器实际运行并保存真实退出码，MCP 可核对并用于
   const env = fixtureProcessEnvironment(fixture.root);
   const result=JSON.parse((await execute(process.execPath,[cli,"validation","run","--project",fixture.path,"--task-id",task.id,"--check-id","syntax"],{env})).stdout);
   assert.equal(result.code,"VALIDATION_PASSED"); assert.equal(result.data.exit_code,0);assert.match(result.data.output,/检查确实执行/);
+  assert.equal(result.data.stale_reason, undefined);
+  assert.equal(result.data.unfinished_at_start, undefined);
   const saved=JSON.parse(await readFile(result.data.log_reference,"utf8"));assert.equal(saved.id,result.data.id);
   assert.equal(((await service.check({})).data as any).quality.execution.state,"checked");
   const closure = compactTaskReceipt(await close(service,task,true));
@@ -67,7 +71,97 @@ test("非零退出、超时与启动失败如实保留，不能通过任务验�
 test("检查期间代码变化，即使进程退出0也不能绑定旧快照",async t=>{
   const {binding,service,task}=await setup(t,"require('fs').writeFileSync('src/new-business.js','export const changed = 2;');");
   const result=await runValidation(binding,task.id,"syntax");assert.equal(result.data.exit_code,0);assert.equal(result.data.state,"stale");
+  assert.equal(result.data.stale_reason, "snapshot_changed");
+  assert.equal(result.data.stale_stage, "snapshot");
+  assert.match(result.data.next_step!, /稳定后.*一次/);
+  const saved = JSON.parse(await readFile(result.data.log_reference, "utf8"));
+  assert.equal(saved.stale_reason, undefined);
+  assert.equal(saved.next_step, undefined);
   assert.equal(((await service.check({})).data as any).quality.execution.checks[0].state,"stale");
+});
+
+test("失败发生在变化中的工作树时保留退出码，不能直接建议修改业务代码", async t => {
+  const { binding, task } = await setup(t, "require('fs').appendFileSync('src/new-business.js','// edit'); process.exit(7)");
+  const result = await runValidation(binding, task.id, "syntax");
+  assert.equal(result.data.state, "failed");
+  assert.equal(result.data.exit_code, 7);
+  assert.equal(result.data.stale_reason, "snapshot_changed");
+  assert.deepEqual(result.data.observed_reasons, ["snapshot_changed"]);
+  assert.equal(result.code, "VALIDATION_NOT_PASSED");
+});
+
+test("命令改动检查来源时保留快照和计划两个原因，先修订失效部分", async t => {
+  const { binding, task } = await setup(t, "require('fs').appendFileSync('package.json','  ')");
+  const { data } = await runValidation(binding, task.id, "syntax");
+  assert.equal(data.state, "stale");
+  assert.deepEqual(data.observed_reasons, ["snapshot_changed", "check_invalid"]);
+  assert.match(data.next_step!, /保留检查 ID/);
+});
+
+// 用夹具内的启动标记控制变更时点，避免依赖固定耗时或写入真实用户项目。
+for (const scenario of ["plan_changed", "task_inactive", "baseline_changed"] as const) {
+  test("执行期间状态变化能区分 " + scenario + "，不自动重跑", async t => {
+    const { fixture, binding, service, task } = await setup(t, `
+      const fs = require("fs"), marker = ".project-dev/local/running-fixture";
+      fs.writeFileSync(marker, "running");
+      const timer = setInterval(() => { if (fs.existsSync(marker + "-release")) clearInterval(timer); }, 20);
+    `, 20000);
+    const marker = join(fixture.path, ".project-dev/local/running-fixture");
+    const running = runValidation(binding, task.id, "syntax");
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try { await readFile(marker); break; }
+        catch (error) {
+          if (attempt >= 400) throw error;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+      }
+      if (scenario === "baseline_changed") {
+        await execute("git", ["switch", "-c", "validation-other"], { cwd: fixture.path, env: fixtureProcessEnvironment(fixture.root) });
+      } else {
+        const update = scenario === "task_inactive"
+          ? { phase: "suspended", suspend_reason: "单独验证挂起后不能引用旧结果" }
+          : { validation_plan: { checks: [{ ...task.validation_plans!.at(-1)!.plan.checks[0]!, description: "调整当前计划说明" }] } };
+        const receipt = await service.update({ task_id: task.id, expected_revision: task.revision, ...update });
+        assert.equal(receipt.outcome, "ok", receipt.code);
+      }
+    } finally {
+      await writeFile(marker + "-release", "release");
+      await running;
+    }
+    const { data } = await running;
+    assert.equal(data.state, "stale");
+    assert.equal(data.exit_code, 0);
+    assert.equal(data.stale_reason, scenario);
+    assert.deepEqual(data.observed_reasons, [scenario]);
+    if (scenario === "baseline_changed") {
+      assert.equal(data.end_snapshot, null);
+      assert.equal(data.stale_stage, "baseline");
+    } else {
+      assert.equal(data.end_snapshot, data.start_snapshot);
+      assert.equal(data.stale_stage, "task");
+    }
+  });
+}
+
+test("业务指纹只约束行为报告，读取异常不暴露原文也不误报快照变化", async t => {
+  const { binding, task } = await setup(t);
+  const start = { snapshot: (await reviewSnapshot(binding, task.baseline_head, task.workspace_baseline)).hash,
+    checkId: "syntax", plan: task.validation_plans!.at(-1)!, behavior: true, businessPlanFingerprint: "a".repeat(64) };
+  const store = { load: async () => task };
+  const changed = await inspectValidationFinish(binding, task, store, start);
+  assert.equal(changed.stale?.stale_reason, "behavior_changed");
+  assert.equal((await inspectValidationFinish(binding, task, store, { ...start, behavior: false })).stale, undefined);
+  for (const reason of ["unreadable", "unknown"] as const) {
+    const error = new Error("sensitive-raw-text");
+    if (reason === "unreadable") Object.assign(error, { code: "EACCES" });
+    const failed = await inspectValidationFinish(binding, task, { load: async () => { throw error; } }, start);
+    assert.equal(failed.stale?.stale_reason, reason);
+    assert.equal(failed.stale?.stale_stage, "task");
+    assert.match(failed.stale!.next_step, /最新任务/);
+    assert.equal(failed.end_snapshot, start.snapshot);
+    assert.doesNotMatch(JSON.stringify(failed.stale), /sensitive-raw-text/);
+  }
 });
 test("脚本声明变化使计划失效，保留计划ID修订并重跑才重新通过",async t=>{
   const {fixture,binding,service,task}=await setup(t);
@@ -83,6 +177,22 @@ test("日志有界且完整输出哈希可追溯，不把截断日志伪装为�
   const {binding,task}=await setup(t,"process.stdout.write('a'.repeat(50000));");
   const result=await runValidation(binding,task.id,"syntax");assert.equal(result.data.output_truncated,true);assert.ok(result.data.output.length<=16000);
   const {digest}=await import("../src/knowledge/document.js");assert.equal(result.data.output_sha256,digest("a".repeat(50000)));
+});
+
+test("已达百次与验证目录读取截断分别说明，不重跑也不清理旧记录", async t => {
+  const { binding, task } = await setup(t);
+  const { data } = await runValidation(binding, task.id, "syntax");
+  const directory = dirname(data.log_reference);
+  const raw = await readFile(data.log_reference, "utf8"), original = JSON.parse(raw);
+  // 用轻量夹具构造边界数量，避免实际启动上百个进程。
+  for (let i = 1; i < 100; i++) {
+    const id = "prior-" + i;
+    await writeFile(join(directory, id + ".json"), JSON.stringify({ ...original, id }));
+  }
+  await assert.rejects(runValidation(binding, task.id, "syntax"), { code: "VALIDATION_RUN_LIMIT", message: /100 次检查运行/ });
+  for (let i = 0; i < 100; i++) await writeFile(join(directory, "extra-" + i), "");
+  await assert.rejects(runValidation(binding, task.id, "syntax"), { code: "VALIDATION_RUN_LIMIT", message: /读取不完整/ });
+  assert.equal(await readFile(data.log_reference, "utf8"), raw);
 });
 test("检查工作目录不能越界或通过链接进入仓库外部",async t=>{
   const {fixture,service,task}=await setup(t);await symlink(fixture.root,join(fixture.path,"outside"));
@@ -129,14 +239,22 @@ test("并发检查不能用较快的成功掩盖仍在运行或最后失败的�
     try { await readFile(marker);break; } catch { if(attempt>=200) throw new Error("首个检查未启动"); await new Promise(resolve=>setTimeout(resolve,20)); }
   }
   const second=await runValidation(binding,task.id,"syntax");assert.equal(second.data.state,"passed");
-  assert.equal(((await service.check({})).data as any).quality.execution.checks[0].state,"unfinished");
+  assert.equal(second.data.unfinished_at_start, true);
+  assert.match(second.data.overlap_hint!, /未结记录/);
+  assert.equal(second.data.stale_reason, undefined);
+  assert.equal(JSON.parse(await readFile(second.data.log_reference, "utf8")).unfinished_at_start, undefined);
+  const pendingReview = (await service.check({})).data as any;
+  assert.equal(pendingReview.quality.execution.checks[0].state,"unfinished");
+  assert.ok(pendingReview.recovery_actions.some((item:any) => item.action === "inspect_running_validation" && item.details.check_id === "syntax"));
   assert.equal((await close(service,task)).code,"VALIDATION_RUN_REQUIRED");
   await writeFile(marker+"-release","continue");assert.equal((await first).data.state,"failed");
   assert.equal(((await service.check({})).data as any).quality.execution.checks[0].state,"failed");
   // 进程已确认死亡的中断启动事实仍保留，新结果可恢复，但未重跑不能视为成功。
   const old={id:"interrupted",task_id:task.id,check_id:"syntax",plan_version:task.validation_plans![0]!.version,started_at:new Date().toISOString(),pid:2_147_483_647};
   await writeFile(join(fixture.path,".project-dev/local/validation",task.id,"interrupted.running"),JSON.stringify(old));
-  assert.equal(((await service.check({})).data as any).quality.execution.checks[0].state,"unfinished");
+  const interrupted = (await service.check({})).data as any;
+  assert.equal(interrupted.quality.execution.checks[0].state,"unfinished");
+  assert.ok(interrupted.recovery_actions.some((item:any) => item.action === "recover_interrupted_validation" && item.details.check_id === "syntax"));
   assert.equal((await runValidation(binding,task.id,"syntax")).data.state,"passed");
   assert.equal(((await service.check({})).data as any).quality.execution.state,"checked");
 });

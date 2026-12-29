@@ -12,7 +12,7 @@ import { ContextReceipts } from "../context/receipts.js";
 import type { InteractionContext } from "../workflow/interaction.js";
 import { ParticipationStore } from "../workflow/participation.js";
 import { HookInput, denyWrite } from "./contracts.js";
-import { projectTool, toolArguments, toolWorkingDirectory, toolCommandDecision, writeKind, shellWritePaths } from "./tool-policy.js";
+import { projectTool, toolArguments, toolWorkingDirectory, inspectTool, shellWritePaths } from "./tool-policy.js";
 import { checkProjectWrite, nativeToolIdentity, observeWriteResult } from "./write-gate.js";
 import { observeCommandDecision } from "./command-observation.js";
 import { hookDiagnosticContext, diagnosticAction, diagnosticCause } from "./diagnostic-context.js";
@@ -35,8 +35,8 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
   if (!parsed.success) return {};
   // 会话开始或压缩后交付一次开发入口。普通提示无须解析意图、查询 Git 或写回执。
   if (parsed.data.hook_event_name === "UserPromptSubmit") return {};
-  const input = parsed.data, write = writeKind(input, pluginRoot), ownTool = projectTool(input.tool_name);
-  const decision = toolCommandDecision(input, pluginRoot), diagnostic = hookDiagnosticContext(input, decision);
+  const input = parsed.data, analysis = inspectTool(input, pluginRoot), ownTool = projectTool(input.tool_name);
+  const { kind: write, decision } = analysis, diagnostic = hookDiagnosticContext(input, decision, analysis.syntax);
   diagnostic.stage = "runtime";
   control.onDiagnostic?.(diagnostic);
   const call = control.trace ?? randomUUID(), workdir = toolWorkingDirectory(input);
@@ -100,7 +100,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     // 显式 MCP 调用独立于自动模式。只对原生工具和会话入口解析项目设置。
     if (runtime.config && !ownTool) {
       stage = "scope";
-      const policy = await scopedHookMode(settings.home, input, workdir, write, config.mode);
+      const policy = await scopedHookMode(settings.home, input, workdir, analysis, config.mode);
       project = policy.project; config.mode = policy.mode;
     }
     automatic = config.mode === "auto"; control.onMode?.(config.mode);
@@ -158,11 +158,11 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
       project = destination.project; targets = destination.paths;
       diagnostic.stage = "scope";
     } else if (write === "shell") {
-      const shellTargets = shellWritePaths(input);
+      const shellTargets = shellWritePaths(input, analysis);
       targetResolution = shellTargets === undefined ? "unknown" : "known";
       if (shellTargets !== undefined && shellTargets !== null && shellTargets.length) {
         diagnostic.stage = "target";
-        const destination = await resolveWriteTargets(input, workdir, project);
+        const destination = await resolveWriteTargets(input, workdir, project, shellTargets);
         project = destination.project; targets = destination.paths;
         diagnostic.stage = "scope";
       }
@@ -170,7 +170,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     const workflow = resolve(pluginRoot, "skills/project-dev/SKILL.md");
     const router = `Project Dev Agent 自动参与入口。项目：${project}。仅在授权修改时读取 ${workflow}。首次接入用 project_prepare(apply:true)，新需求用 project_context 查询依据并建任务，同一需求续接用 task_check(mode:"resume")；交付前执行完整审查。`;
     let binding;
-    const bootstrap = input.hook_event_name === "PreToolUse" && isBootstrapCommand(input);
+    const bootstrap = input.hook_event_name === "PreToolUse" && isBootstrapCommand(input, analysis);
     try { binding = await new PluginSettings(settings.home).bind(project, value => Object.assign(diagnostic, value)); }
     catch (error) {
       if (!hasCode(error, "PLUGIN_NOT_CONFIGURED") && !hasCode(error, "PROJECT_NOT_ENROLLED")) throw error;
@@ -184,7 +184,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
       diagnostic.decision = input.hook_event_name === "PreToolUse" ? "deny" : "incomplete"; diagnostic.required_action = "prepare"; diagnostic.cause_code = diagnosticCause(error);
       await record("hook.finished", { ...event, project, outcome: write ? "incomplete" : "ok", reason: "PROJECT_SETUP_REQUIRED", duration: performance.now() - started });
       return input.hook_event_name === "PreToolUse"
-        ? await complete(denyWrite(`Project Dev Agent：当前项目尚未初始化。先用 project=${project} 调用 project_prepare(apply:true)，再 project_scan、project_context 和 task_open，补齐后重试修改。`))
+        ? await complete(denyWrite(`Project Dev Agent：当前项目尚未初始化。仅需读取时请拆为独立静态查询。需要修改时用 project=${project} 调用 project_prepare(apply:true)，根据返回状态继续。若已准备仍被拒绝，先核对实际工具目录与项目根目录，勿重复接入。`))
         : await complete({ hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: `${router}\n当前项目尚未接入，project_prepare(apply:true) 仅登记当前 Git 根目录并保留其他项目记录；不会把父目录加入范围。显式设置的工作范围仍须遵守。` } });
     }
     guard();
@@ -195,7 +195,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     }
     if (input.hook_event_name === "PreToolUse") {
       stage = "guard";
-      const result = await checkProjectWrite(input, binding, interaction, settings.home, pluginRoot, diagnostic, targets, targetResolution);
+      const result = await checkProjectWrite(input, binding, interaction, settings.home, pluginRoot, diagnostic, targets, targetResolution, analysis);
       guard();
       await record("participation.checked", { ...event, project, ...(result.task ? { task: result.task } : {}),
         outcome: result.ready ? "ok" : "incomplete", reason: result.reason,
@@ -205,7 +205,7 @@ export async function handleHook(raw: unknown, pluginRoot: string, home?: string
     }
     if (input.hook_event_name === "PostToolUse") {
       stage = "guard";
-      const observed = await observeWriteResult(input, binding, interaction, settings.home, targets);
+      const observed = await observeWriteResult(input, binding, interaction, settings.home, targets, analysis);
       const failed = observed === "failed";
       diagnostic.stage = "ready"; diagnostic.decision = observed === false || failed ? "degraded" : "allow"; diagnostic.required_action = observed === false || failed ? "review_runtime" : observed ? "check_task" : "none";
       if (observed === undefined) {
